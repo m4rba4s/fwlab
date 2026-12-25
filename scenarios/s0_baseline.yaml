@@ -1,0 +1,7 @@
+id: S0
+name: "Clean Baseline (Secure Boot + SMM + TPM 2.0)"
+description: "Unmodified OVMF built from edk2-stable202611 with SECURE_BOOT_ENABLE, SMM_REQUIRE, and TPM2_ENABLE; lab PK/KEK/db enrolled; signed minimal Linux guest with no network."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/firmware/OVMF_VARS.enrolled.fd"
+esp_img: "work/guest/esp.img"
+expected_alerts: []

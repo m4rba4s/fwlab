@@ -1,0 +1,88 @@
+#!/bin/sh
+# FWLab minimal zero-network guest telemetry collector (Stage 1).
+# Runs inside QEMU q35 + SMM + TPM 2.0 guest; writes structured telemetry to COM2 (/dev/ttyS1).
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t securityfs securityfs /sys/kernel/security 2>/dev/null || true
+mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+
+TELEM=/dev/ttyS1
+if [ ! -c "$TELEM" ]; then
+  TELEM=/dev/ttyS0
+fi
+
+# Give kernel a brief moment to expose TPM2 sysfs/securityfs nodes
+i=0
+while [ ! -r /sys/kernel/security/tpm0/binary_bios_measurements ] && [ "$i" -lt 20 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+
+emit() {
+  printf '%s\n' "$1" > "$TELEM"
+}
+
+emit "===FWLAB_BEGIN==="
+emit "KERNEL:$(uname -r)"
+
+# 1. TPM2 event log (single-line base64)
+if [ -r /sys/kernel/security/tpm0/binary_bios_measurements ]; then
+  b64="$(base64 /sys/kernel/security/tpm0/binary_bios_measurements | tr -d '\r\n')"
+  emit "EVENTLOG_B64:${b64}"
+else
+  emit "EVENTLOG_B64:MISSING"
+fi
+
+# 2. TPM2 PCR SHA-256 bank (0..23)
+for p in $(seq 0 23); do
+  pf="/sys/class/tpm/tpm0/pcr-sha256/${p}"
+  if [ -r "$pf" ]; then
+    val="$(tr -d ' \r\n' < "$pf" | tr 'A-F' 'a-f')"
+    emit "PCR_SHA256:${p}:${val}"
+  fi
+done
+
+# 3. UEFI variable names + hex values of security-relevant & canary vars
+if [ -d /sys/firmware/efi/efivars ]; then
+  names=""
+  for f in /sys/firmware/efi/efivars/*; do
+    [ -e "$f" ] || continue
+    bn="$(basename "$f")"
+    if [ -z "$names" ]; then
+      names="$bn"
+    else
+      names="${names},${bn}"
+    fi
+    case "$bn" in
+      SecureBoot-*|SetupMode-*|AuditMode-*|DeployedMode-*|BootOrder-*|BootCurrent-*|FWLabCanary-*)
+        hex="$(od -An -tx1 -v "$f" | tr -d ' \r\n')"
+        emit "EFIVAR:${bn}:${hex}"
+        ;;
+      PK-*|KEK-*|db-*|dbx-*)
+        sha="$(sha256sum "$f" | awk '{print $1}')"
+        sz="$(wc -c < "$f" | tr -d ' ')"
+        emit "EFIVAR_DIGEST:${bn}:${sz}:${sha}"
+        ;;
+    esac
+  done
+  emit "EFIVAR_LIST:${names}"
+else
+  emit "EFIVAR_LIST:MISSING"
+fi
+
+# 4. Relevant kernel boot lines (Secure Boot & EFI)
+dmesg | grep -iE 'secure ?boot|efi:|tpm|fwlab' | while IFS= read -r line; do
+  emit "DMESG:${line}"
+done
+
+emit "===FWLAB_END==="
+sync
+
+# Cleanly power off the VM (no reboot)
+poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger
+while true; do sleep 1; done

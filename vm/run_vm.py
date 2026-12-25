@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""FWLab VM Runner (Stage 1): QEMU q35 + SMM + protected pflash + swtpm TPM 2.0, zero network."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+WORK_DIR = REPO_DIR / "work"
+FW_DIR = WORK_DIR / "firmware"
+TPM_TEMPLATE = FW_DIR / "tpmstate.template"
+ACTIVE_DIR = WORK_DIR / "active"
+BASELINE_DIR = WORK_DIR / "baseline"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_tpm_template() -> Path:
+    """Create a single deterministic swtpm TPM 2.0 template state if missing."""
+    if (TPM_TEMPLATE / "tpm2-00.permall").is_file():
+        return TPM_TEMPLATE
+    TPM_TEMPLATE.mkdir(parents=True, exist_ok=True)
+    os.chmod(TPM_TEMPLATE, 0o700)
+    print(f"[fwlab-vm] Initializing swtpm TPM 2.0 template in {TPM_TEMPLATE}...")
+    subprocess.run(
+        [
+            "swtpm_setup",
+            "--tpmstate",
+            str(TPM_TEMPLATE),
+            "--tpm2",
+            "--lock-nvram",
+            "--overwrite",
+        ],
+        check=True,
+    )
+    return TPM_TEMPLATE
+
+
+def parse_guest_telemetry(raw_path: Path, eventlog_out: Path) -> dict[str, Any]:
+    """Parse structured telemetry emitted by guest/init on COM2 (/dev/ttyS1)."""
+    text = raw_path.read_text(encoding="utf-8", errors="replace") if raw_path.is_file() else ""
+    lines = [ln.rstrip("\r") for ln in text.splitlines()]
+    in_block = False
+    found_begin = False
+    found_end = False
+    kernel = ""
+    pcrs: dict[str, str] = {}
+    efivars: dict[str, str] = {}
+    efivar_digests: dict[str, dict[str, Any]] = {}
+    efivar_list: list[str] = []
+    dmesg_lines: list[str] = []
+    eventlog_present = False
+    eventlog_bytes = b""
+
+    for ln in lines:
+        if ln == "===FWLAB_BEGIN===":
+            in_block = True
+            found_begin = True
+            continue
+        if ln == "===FWLAB_END===":
+            found_end = True
+            in_block = False
+            continue
+        if not in_block:
+            continue
+        if ln.startswith("KERNEL:"):
+            kernel = ln.split(":", 1)[1].strip()
+        elif ln.startswith("EVENTLOG_B64:"):
+            payload = ln.split(":", 1)[1].strip()
+            if payload and payload != "MISSING":
+                eventlog_bytes = base64.b64decode(payload)
+                eventlog_out.write_bytes(eventlog_bytes)
+                eventlog_present = True
+        elif ln.startswith("PCR_SHA256:"):
+            parts = ln.split(":", 2)
+            if len(parts) == 3:
+                pcrs[parts[1]] = parts[2].lower()
+        elif ln.startswith("EFIVAR:"):
+            parts = ln.split(":", 2)
+            if len(parts) == 3:
+                efivars[parts[1]] = parts[2].lower()
+        elif ln.startswith("EFIVAR_DIGEST:"):
+            parts = ln.split(":", 3)
+            if len(parts) == 4:
+                efivar_digests[parts[1]] = {"size": int(parts[2]), "sha256": parts[3].lower()}
+        elif ln.startswith("EFIVAR_LIST:"):
+            raw_list = ln.split(":", 1)[1].strip()
+            if raw_list and raw_list != "MISSING":
+                efivar_list = [x for x in raw_list.split(",") if x]
+        elif ln.startswith("DMESG:"):
+            dmesg_lines.append(ln.split(":", 1)[1])
+
+    # Decode boolean UEFI variables (4-byte attributes header + 1-byte value)
+    decoded_vars: dict[str, Any] = {}
+    for k, hx in efivars.items():
+        short = k.split("-", 1)[0]
+        try:
+            b = bytes.fromhex(hx)
+        except ValueError:
+            continue
+        if len(b) >= 5 and short in {"SecureBoot", "SetupMode", "AuditMode", "DeployedMode"}:
+            decoded_vars[short] = int(b[4])
+        elif len(b) > 4 and short == "FWLabCanary":
+            decoded_vars[short] = b[4:].decode("utf-8", errors="replace")
+        elif len(b) >= 6 and short in {"BootCurrent"}:
+            decoded_vars[short] = f"{int.from_bytes(b[4:6], 'little'):04X}"
+        elif short == "BootOrder" and len(b) >= 4:
+            entries = [
+                f"{int.from_bytes(b[i:i+2], 'little'):04X}"
+                for i in range(4, len(b) - 1, 2)
+            ]
+            decoded_vars[short] = entries
+
+    return {
+        "complete": found_begin and found_end,
+        "kernel": kernel,
+        "eventlog_present": eventlog_present,
+        "eventlog_size": len(eventlog_bytes),
+        "eventlog_sha256": hashlib.sha256(eventlog_bytes).hexdigest() if eventlog_bytes else "",
+        "pcr_sha256": pcrs,
+        "efivars_raw": efivars,
+        "efivars_decoded": decoded_vars,
+        "efivar_digests": efivar_digests,
+        "efivar_list": sorted(efivar_list),
+        "dmesg_lines": dmesg_lines,
+    }
+
+
+def wait_for_socket(sock_path: Path, timeout_sec: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if sock_path.exists():
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"swtpm socket did not appear at {sock_path}")
+
+
+def copy_clean_state(src: Path, dst: Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+    os.chmod(dst, 0o700)
+
+
+def reset_active_to_baseline() -> dict[str, str]:
+    """Restore work/active/ flash, ESP, and TPM template state from work/baseline/."""
+    hashes_file = BASELINE_DIR / "hashes.json"
+    if not hashes_file.is_file():
+        raise RuntimeError(f"Baseline not found at {hashes_file}; run `make baseline` first.")
+    expected = json.loads(hashes_file.read_text(encoding="utf-8"))
+    ACTIVE_DIR.mkdir(parents=True, exist_ok=True)
+    for name in ("OVMF_CODE.fd", "OVMF_VARS.fd", "esp.img"):
+        src = BASELINE_DIR / name
+        dst = ACTIVE_DIR / name
+        if not src.is_file():
+            raise RuntimeError(f"Missing baseline image: {src}")
+        shutil.copy2(src, dst)
+        actual_hash = sha256_file(dst)
+        if actual_hash != expected["images"][name]:
+            raise RuntimeError(f"Hash mismatch after reset for {name}: {actual_hash} != {expected['images'][name]}")
+    copy_clean_state(BASELINE_DIR / "tpmstate", ACTIVE_DIR / "tpmstate")
+    for stale in ("eventlog.bin", "guest_telemetry.json", "guest_telemetry.raw", "guest_console.log", "ovmf_debug.log", "run_meta.json", "report.json", "report.md"):
+        p = ACTIVE_DIR / stale
+        if p.exists():
+            p.unlink()
+    return expected["images"]
+
+
+def run_scenario(
+    scenario_path: Path,
+    out_dir: Path,
+    *,
+    timeout_sec: int = 60,
+    keep_tpm_template: bool = True,
+) -> dict[str, Any]:
+    scenario = yaml.safe_load(scenario_path.read_text(encoding="utf-8"))
+    ovmf_code = (REPO_DIR / scenario["ovmf_code"]).resolve()
+    ovmf_vars = (REPO_DIR / scenario["ovmf_vars"]).resolve()
+    esp_img = (REPO_DIR / scenario["esp_img"]).resolve()
+    for p in (ovmf_code, ovmf_vars, esp_img):
+        if not p.is_file():
+            raise RuntimeError(f"Missing scenario artifact: {p}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    active_code = out_dir / "OVMF_CODE.fd"
+    active_vars = out_dir / "OVMF_VARS.fd"
+    active_esp = out_dir / "esp.img"
+    active_tpm = out_dir / "tpmstate"
+    tpm_sock = out_dir / "swtpm.sock"
+
+    if keep_tpm_template:
+        tmpl = ensure_tpm_template()
+        copy_clean_state(tmpl, active_tpm)
+    elif not active_tpm.is_dir():
+        tmpl = ensure_tpm_template()
+        copy_clean_state(tmpl, active_tpm)
+
+    # Do not copy over self if running in-place
+    if ovmf_code != active_code.resolve():
+        shutil.copy2(ovmf_code, active_code)
+    if ovmf_vars != active_vars.resolve():
+        shutil.copy2(ovmf_vars, active_vars)
+    if esp_img != active_esp.resolve():
+        shutil.copy2(esp_img, active_esp)
+
+    debug_log = out_dir / "ovmf_debug.log"
+    console_log = out_dir / "guest_console.log"
+    telem_raw = out_dir / "guest_telemetry.raw"
+    eventlog_bin = out_dir / "eventlog.bin"
+    telem_json = out_dir / "guest_telemetry.json"
+    for p in (debug_log, console_log, telem_raw, eventlog_bin, tpm_sock):
+        if p.exists():
+            p.unlink()
+
+    swtpm_cmd = [
+        "swtpm",
+        "socket",
+        "--tpmstate",
+        f"dir={active_tpm}",
+        "--ctrl",
+        f"type=unixio,path={tpm_sock}",
+        "--tpm2",
+        "--log",
+        f"file={out_dir / 'swtpm.log'}",
+    ]
+    accel_args = ["-machine", "q35,smm=on,accel=kvm", "-cpu", "host"]
+    if not Path("/dev/kvm").exists() or not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        accel_args = ["-machine", "q35,smm=on,accel=tcg", "-cpu", "max"]
+
+    qemu_cmd = [
+        "qemu-system-x86_64",
+        *accel_args,
+        "-m",
+        "512M",
+        "-smp",
+        "2",
+        "-no-reboot",
+        "-nographic",
+        "-display",
+        "none",
+        "-nic",
+        "none",
+        "-global",
+        "driver=cfi.pflash01,property=secure,value=on",
+        "-global",
+        "ICH9-LPC.disable_s3=1",
+        "-drive",
+        f"if=pflash,format=raw,unit=0,readonly=on,file={active_code}",
+        "-drive",
+        f"if=pflash,format=raw,unit=1,file={active_vars}",
+        "-chardev",
+        f"socket,id=chrtpm,path={tpm_sock}",
+        "-tpmdev",
+        "emulator,id=tpm0,chardev=chrtpm",
+        "-device",
+        "tpm-crb,tpmdev=tpm0",
+        "-drive",
+        f"if=virtio,format=raw,file={active_esp}",
+        "-debugcon",
+        f"file:{debug_log}",
+        "-global",
+        "isa-debugcon.iobase=0x402",
+        "-serial",
+        f"file:{console_log}",
+        "-serial",
+        f"file:{telem_raw}",
+    ]
+
+    t0 = time.monotonic()
+    swtpm_proc = subprocess.Popen(swtpm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    qemu_rc = -1
+    timed_out = False
+    try:
+        wait_for_socket(tpm_sock, timeout_sec=10.0)
+        try:
+            proc = subprocess.run(qemu_cmd, timeout=timeout_sec, capture_output=True, text=True, check=False)
+            qemu_rc = proc.returncode
+            if qemu_rc != 0:
+                (out_dir / "qemu_stderr.log").write_text(proc.stderr or "", encoding="utf-8")
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    finally:
+        if swtpm_proc.poll() is None:
+            swtpm_proc.send_signal(signal.SIGTERM)
+            try:
+                swtpm_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                swtpm_proc.kill()
+                swtpm_proc.wait(timeout=5)
+        if tpm_sock.exists():
+            tpm_sock.unlink()
+
+    elapsed = round(time.monotonic() - t0, 3)
+    telemetry = parse_guest_telemetry(telem_raw, eventlog_bin)
+    telem_json.write_text(json.dumps(telemetry, indent=2) + "\n", encoding="utf-8")
+
+    meta = {
+        "scenario_id": scenario["id"],
+        "scenario_name": scenario["name"],
+        "scenario_path": str(scenario_path.relative_to(REPO_DIR)),
+        "expected_alerts": scenario.get("expected_alerts", []),
+        "elapsed_sec": elapsed,
+        "qemu_rc": qemu_rc,
+        "timed_out": timed_out,
+        "telemetry_complete": telemetry["complete"],
+        "eventlog_present": telemetry["eventlog_present"],
+        "images_sha256": {
+            "OVMF_CODE.fd": sha256_file(active_code),
+            "OVMF_VARS.fd": sha256_file(active_vars),
+            "esp.img": sha256_file(active_esp),
+        },
+        "debugcon_size": debug_log.stat().st_size if debug_log.is_file() else 0,
+    }
+    (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    if timed_out:
+        raise RuntimeError(f"QEMU timed out after {timeout_sec}s; inspect {debug_log} and {console_log}")
+    if qemu_rc != 0:
+        raise RuntimeError(f"QEMU exited with rc={qemu_rc}; inspect {out_dir / 'qemu_stderr.log'} and {debug_log}")
+    if not telemetry["complete"]:
+        raise RuntimeError(f"Guest telemetry incomplete (missing BEGIN/END); inspect {console_log} and {debug_log}")
+    return meta
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="FWLab QEMU + swtpm VM runner")
+    parser.add_argument("--scenario", type=Path, help="Path to scenario YAML")
+    parser.add_argument("--out-dir", type=Path, default=ACTIVE_DIR, help="Run output directory")
+    parser.add_argument("--timeout", type=int, default=60, help="QEMU boot timeout in seconds")
+    parser.add_argument("--reset", action="store_true", help="Reset work/active/ to baseline hashes")
+    args = parser.parse_args()
+
+    if args.reset:
+        imgs = reset_active_to_baseline()
+        print("[fwlab-vm] Reset work/active/ to baseline hashes:")
+        for k, v in imgs.items():
+            print(f"  {k:15s} {v}")
+        return 0
+
+    if not args.scenario:
+        parser.error("--scenario is required unless --reset is set")
+
+    meta = run_scenario(args.scenario.resolve(), args.out_dir.resolve(), timeout_sec=args.timeout)
+    print(
+        f"[fwlab-vm] {meta['scenario_id']} finished in {meta['elapsed_sec']}s "
+        f"(rc={meta['qemu_rc']}, eventlog={meta['eventlog_present']})"
+    )
+    print(f"  OVMF_CODE.fd = {meta['images_sha256']['OVMF_CODE.fd']}")
+    print(f"  OVMF_VARS.fd = {meta['images_sha256']['OVMF_VARS.fd']}")
+    print(f"  esp.img      = {meta['images_sha256']['esp.img']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

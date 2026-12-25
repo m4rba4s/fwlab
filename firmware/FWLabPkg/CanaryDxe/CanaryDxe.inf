@@ -1,0 +1,25 @@
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = CanaryDxe
+  FILE_GUID                      = 46574C41-4230-4341-4E41-525930303031
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = CanaryDxeEntryPoint
+
+[Sources]
+  CanaryDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  FWLabPkg/FWLabPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+  DebugLib
+
+[Guids]
+  gFwLabCanaryVarGuid
+
+[Depex]
+  gEfiVariableWriteArchProtocolGuid

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Build minimal zero-network guest initramfs (busybox), sign kernel & FwLabBoot.efi
+# with lab db key, and pack a 64 MiB FAT32 ESP image using mtools (ZERO sudo, ZERO loop mounts).
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="${REPO_DIR}/work"
+KEY_DIR="${WORK_DIR}/keys"
+FW_DIR="${WORK_DIR}/firmware"
+GUEST_DIR="${WORK_DIR}/guest"
+INITRD_ROOT="${WORK_DIR}/build/initramfs-root"
+HOST_KERNEL="/boot/vmlinuz-7.3.11-300.fc45.x86_64"
+
+for req in "${KEY_DIR}/db.key" "${KEY_DIR}/db.crt" "${FW_DIR}/FwLabBoot.unsigned.efi" "${HOST_KERNEL}"; do
+  if [[ ! -f "${req}" ]]; then
+    echo "[fwlab] ERROR: missing prerequisite ${req}" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "${GUEST_DIR}"
+rm -rf "${INITRD_ROOT}"
+mkdir -p "${INITRD_ROOT}"/{bin,sbin,proc,sys,dev,etc,tmp}
+
+# 1. Populate static busybox & applet symlinks
+BUSYBOX_BIN="$(command -v busybox)"
+cp -f "${BUSYBOX_BIN}" "${INITRD_ROOT}/bin/busybox"
+chmod 755 "${INITRD_ROOT}/bin/busybox"
+for app in sh mount umount ls cat echo grep awk tr od base64 sha256sum wc seq basename sleep sync poweroff dmesg uname mkdir; do
+  ln -sf /bin/busybox "${INITRD_ROOT}/bin/${app}"
+done
+ln -sf /bin/busybox "${INITRD_ROOT}/sbin/poweroff"
+
+cp -f "${REPO_DIR}/guest/init" "${INITRD_ROOT}/init"
+chmod 755 "${INITRD_ROOT}/init"
+
+# Pack gzip-compressed newc cpio initramfs
+(
+  cd "${INITRD_ROOT}"
+  find . | LC_ALL=C sort | cpio --quiet -o -H newc | gzip -9 > "${GUEST_DIR}/initramfs.img"
+)
+echo "[fwlab] initramfs built: ${GUEST_DIR}/initramfs.img ($(stat -c '%s' "${GUEST_DIR}/initramfs.img") bytes)"
+
+# 2. Sign guest kernel (strip distro sig first) & FwLabBoot.efi strictly with our lab db key
+cp -f "${HOST_KERNEL}" "${GUEST_DIR}/vmlinuz.raw"
+sbattach --remove "${GUEST_DIR}/vmlinuz.raw" 2>/dev/null || true
+sbsign --key "${KEY_DIR}/db.key" --cert "${KEY_DIR}/db.crt" \
+  --output "${GUEST_DIR}/vmlinuz.signed.efi" "${GUEST_DIR}/vmlinuz.raw"
+sbverify --cert "${KEY_DIR}/db.crt" "${GUEST_DIR}/vmlinuz.signed.efi"
+
+sbsign --key "${KEY_DIR}/db.key" --cert "${KEY_DIR}/db.crt" \
+  --output "${GUEST_DIR}/BOOTX64.EFI" "${FW_DIR}/FwLabBoot.unsigned.efi"
+sbverify --cert "${KEY_DIR}/db.crt" "${GUEST_DIR}/BOOTX64.EFI"
+
+# 3. Build 64 MiB FAT32 ESP image without sudo or loop mounts
+ESP_IMG="${GUEST_DIR}/esp.img"
+rm -f "${ESP_IMG}"
+truncate -s 64M "${ESP_IMG}"
+mkfs.vfat -F 32 -n FWLABESP "${ESP_IMG}" >/dev/null
+mmd -i "${ESP_IMG}" ::/EFI ::/EFI/BOOT ::/EFI/FWLAB
+mcopy -i "${ESP_IMG}" "${GUEST_DIR}/BOOTX64.EFI"       ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "${ESP_IMG}" "${GUEST_DIR}/vmlinuz.signed.efi" ::/EFI/FWLAB/VMLINUZ.EFI
+mcopy -i "${ESP_IMG}" "${GUEST_DIR}/initramfs.img"      ::/EFI/FWLAB/INITRAMFS.IMG
+
+echo "[fwlab] ESP image contents:"
+mdir -i "${ESP_IMG}" -/ ::/
+sha256sum "${ESP_IMG}"

@@ -1,0 +1,33 @@
+# FWLab Stage 1 pinned dependencies and host toolchain snapshot
+schema_version: 1
+recorded_at: "2026-12-25"
+
+upstream:
+  edk2:
+    repo: "https://github.com/tianocore/edk2.git"
+    tag: "edk2-stable202611"
+    commit: "556dcfb466e9f05affeaff881d738807f8156d3c"
+  uefitool:
+    repo: "https://github.com/LongSoft/UEFITool.git"
+    tag: "A78"
+    commit: "d69caea4cae06ef8e468f24717af288a1111923a"
+
+guest:
+  kernel_path: "/boot/vmlinuz-7.3.11-300.fc45.x86_64"
+  busybox_version: "1.38.0"
+
+host_toolchain:
+  os: "Fedora release 45 (Forty Five)"
+  qemu: "11.1.4"
+  swtpm: "0.10.2"
+  tpm2_tools: "5.8"
+  gcc: "16.2.1"
+  nasm: "3.02"
+  acpica_tools: "20260930"
+  libuuid_devel: "2.42.4"
+  sbsigntools: "0.9.5"
+  python3_virt_firmware: "26.12"
+  openssl: "4.0.4"
+  cmake: "4.3.0"
+  python3: "3.15.3"
+  mtools: "4.0.50"

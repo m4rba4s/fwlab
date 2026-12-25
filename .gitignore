@@ -1,0 +1,7 @@
+work/
+keys/out/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.swp

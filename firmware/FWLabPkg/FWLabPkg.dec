@@ -1,0 +1,9 @@
+[Defines]
+  DEC_SPECIFICATION              = 0x0001001A
+  PACKAGE_NAME                   = FWLabPkg
+  PACKAGE_GUID                   = 46574C41-4230-504B-4730-303030303031
+  PACKAGE_VERSION                = 0.1
+
+[Guids]
+  # {46574C41-4230-5641-5230-303030303031}
+  gFwLabCanaryVarGuid = { 0x46574c41, 0x4230, 0x5641, { 0x52, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31 } }
