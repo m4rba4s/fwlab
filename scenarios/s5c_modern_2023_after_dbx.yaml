@@ -1,0 +1,10 @@
+id: S5c
+name: "Modern CA-2023 Bootloader Still Boots After dbx Revocation"
+description: "Boots the clean current CA-2023 ESP on the same dbx-updated OVMF_VARS.s5b.fd, confirming zero collateral outage after revoking the legacy loader."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/scenarios/OVMF_VARS.s5b.fd"
+esp_img: "work/guest/esp.img"
+expected_alerts:
+  - "flash_vars_hash_changed"
+  - "dbx_revocation_active"
+  - "tpm_pcr_changed"

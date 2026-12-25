@@ -1,0 +1,14 @@
+id: S5b
+name: "Legacy CA-2011 Bootloader Blocked by dbx Revocation"
+description: "Applies the exact Authenticode SHA-256 revocation hash of BOOTX64.LEGACY2011.EFI into UEFI dbx. OVMF Secure Boot must refuse execution even though Legacy UEFI CA 2011 is still in db."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/scenarios/OVMF_VARS.s5b.fd"
+esp_img: "work/scenarios/esp.s5.img"
+expect_boot_blocked: true
+timeout_sec: 22
+expected_alerts:
+  - "flash_vars_hash_changed"
+  - "dbx_revocation_active"
+  - "esp_hash_changed"
+  - "esp_file_modified"
+  - "secure_boot_blocked_execution"

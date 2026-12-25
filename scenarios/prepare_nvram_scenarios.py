@@ -11,14 +11,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from analyzer import pe_auth  # noqa: E402
+
 REPO_DIR = Path(__file__).resolve().parent.parent
 WORK_DIR = REPO_DIR / "work"
 BASELINE_VARS = WORK_DIR / "baseline" / "OVMF_VARS.fd"
 SCEN_DIR = WORK_DIR / "scenarios"
 ROGUE_DB_CRT = WORK_DIR / "keys" / "rogue_db.crt"
+LEGACY_2011_CRT = WORK_DIR / "keys" / "legacy_db_2011.crt"
+LEGACY_2011_EFI = WORK_DIR / "guest" / "BOOTX64.LEGACY2011.EFI"
 
 EFI_GLOBAL_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 ROGUE_OWNER_GUID = "46574c41-4230-524f-4755-453030303031"
+LEGACY_OWNER_GUID = "46574c41-4230-3230-3131-000000000001"
+DBX_OWNER_GUID = "46574c41-4230-4442-5830-000000000001"
 
 
 def build_load_option(attributes: int, description: str, file_path: bytes) -> bytes:
@@ -132,6 +139,41 @@ def prepare_s4b(base_vars: Path, out_vars: Path) -> None:
     print(f"[fwlab-scen] S4b NVRAM (SecureBootEnable=0) prepared: {out_vars}")
 
 
+def prepare_s5(base_vars: Path, out_vars: Path) -> None:
+    """S5: Add legacy CA-2011 cert to db WITHOUT revoking the legacy loader hash in dbx."""
+    run(
+        [
+            "virt-fw-vars",
+            "-i",
+            str(base_vars),
+            "--add-db",
+            LEGACY_OWNER_GUID,
+            str(LEGACY_2011_CRT),
+            "-o",
+            str(out_vars),
+        ]
+    )
+    print(f"[fwlab-scen] S5 NVRAM (Legacy CA-2011 in db, unrevoked) prepared: {out_vars}")
+
+
+def prepare_s5b(s5_vars: Path, out_vars: Path) -> None:
+    """S5b: Revoke BOOTX64.LEGACY2011.EFI by adding its exact Authenticode SHA-256 hash to dbx."""
+    auth_hash = pe_auth.pe_authenticode_sha256(LEGACY_2011_EFI.read_bytes())
+    run(
+        [
+            "virt-fw-vars",
+            "-i",
+            str(s5_vars),
+            "--add-dbx-hash",
+            DBX_OWNER_GUID,
+            auth_hash,
+            "-o",
+            str(out_vars),
+        ]
+    )
+    print(f"[fwlab-scen] S5b NVRAM (dbx += {auth_hash[:16]}...) prepared: {out_vars}")
+
+
 def main() -> int:
     if not BASELINE_VARS.is_file():
         print(f"[fwlab-scen] ERROR: missing {BASELINE_VARS}; run `make baseline` first.", file=sys.stderr)
@@ -143,6 +185,9 @@ def main() -> int:
     prepare_s2(BASELINE_VARS, SCEN_DIR / "OVMF_VARS.s2.fd")
     prepare_s4(BASELINE_VARS, SCEN_DIR / "OVMF_VARS.s4.fd")
     prepare_s4b(BASELINE_VARS, SCEN_DIR / "OVMF_VARS.s4b.fd")
+    if LEGACY_2011_CRT.is_file() and LEGACY_2011_EFI.is_file():
+        prepare_s5(BASELINE_VARS, SCEN_DIR / "OVMF_VARS.s5.fd")
+        prepare_s5b(SCEN_DIR / "OVMF_VARS.s5.fd", SCEN_DIR / "OVMF_VARS.s5b.fd")
     return 0
 
 

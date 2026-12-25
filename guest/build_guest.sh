@@ -79,6 +79,17 @@ ESP_S3B="${SCEN_DIR}/esp.s3b.img"
 cp -f "${ESP_IMG}" "${ESP_S3B}"
 mcopy -o -i "${ESP_S3B}" "${GUEST_DIR}/BOOTX64.ALT.EFI" ::/EFI/BOOT/BOOTX64.EFI
 
+# 6. S5 / S5b legacy-signed ESP (signed with FWLab Legacy UEFI CA 2011)
+if [[ -f "${KEY_DIR}/legacy_db_2011.key" && -f "${KEY_DIR}/legacy_db_2011.crt" ]]; then
+  sbsign --key "${KEY_DIR}/legacy_db_2011.key" --cert "${KEY_DIR}/legacy_db_2011.crt" \
+    --output "${GUEST_DIR}/BOOTX64.LEGACY2011.EFI" "${FW_DIR}/FwLabBootAlt.unsigned.efi"
+  sbverify --cert "${KEY_DIR}/legacy_db_2011.crt" "${GUEST_DIR}/BOOTX64.LEGACY2011.EFI"
+  ESP_S5="${SCEN_DIR}/esp.s5.img"
+  cp -f "${ESP_IMG}" "${ESP_S5}"
+  mcopy -o -i "${ESP_S5}" "${GUEST_DIR}/BOOTX64.LEGACY2011.EFI" ::/EFI/BOOT/BOOTX64.EFI
+  sha256sum "${ESP_S5}"
+fi
+
 echo "[fwlab] ESP image contents (baseline):"
 mdir -i "${ESP_IMG}" -/ ::/
 sha256sum "${ESP_IMG}" "${ESP_S3}" "${ESP_S3B}"

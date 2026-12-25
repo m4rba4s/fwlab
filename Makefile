@@ -1,26 +1,32 @@
-SHELL := /usr/bin/env bash
+SHELL := /usr/bin/bash
 .DEFAULT_GOAL := help
 
 S ?= 0
+DIFF ?= easy
 SCENARIO_FILE := $(if $(filter 1,$(S)),scenarios/s1_canary_dxe.yaml,\
                  $(if $(filter 2,$(S)),scenarios/s2_nvram_bootorder.yaml,\
                  $(if $(filter 3,$(S)),scenarios/s3_esp_unsigned_blocked.yaml,\
                  $(if $(filter 3b,$(S)),scenarios/s3b_esp_signed_drift.yaml,\
                  $(if $(filter 4,$(S)),scenarios/s4_rogue_db_key.yaml,\
                  $(if $(filter 4b,$(S)),scenarios/s4b_secureboot_off.yaml,\
-                 scenarios/s0_baseline.yaml))))))
+                 $(if $(filter 5,$(S)),scenarios/s5_legacy_loader_unrevoked.yaml,\
+                 $(if $(filter 5b,$(S)),scenarios/s5b_legacy_loader_dbx_revoked.yaml,\
+                 $(if $(filter 5c,$(S)),scenarios/s5c_modern_2023_after_dbx.yaml,\
+                 scenarios/s0_baseline.yaml)))))))))
 
-.PHONY: help build baseline run detect reset test clean-work
+.PHONY: help build baseline run detect reset audit-2023 exercise test clean-work
 
 help:
-	@echo "FWLab Stage 1+2 (local-only, zero sudo, zero guest network):"
+	@echo "FWLab P0+P1+P2 (local-only, zero sudo, zero guest network):"
 	@echo "  make build        Build UEFIExtract, OVMF S0, surgical FMMT S1, FwLabBoot(+Alt), keys, ESPs"
-	@echo "  make baseline     Run S0, freeze baseline, and derive S2/S4/S4b NVRAM images"
-	@echo "  make run S=<id>   Run scenario: 0 | 1 | 2 | 3 | 3b | 4 | 4b"
+	@echo "  make baseline     Run S0, freeze baseline, and derive S2/S4/S4b/S5/S5b NVRAM images"
+	@echo "  make run S=<id>   Run scenario: 0 | 1 | 2 | 3 | 3b | 4 | 4b | 5 | 5b | 5c"
 	@echo "  make detect       Run offline + TPM2 + guest detection diff against baseline"
+	@echo "  make audit-2023   Dry-run CA-2011 -> CA-2023 & dbx readiness audit on ESP/NVRAM"
+	@echo "  make exercise     Start blind purple-team drill (DIFF=easy|hard)"
 	@echo "  make reset        Restore work/active/ flash, ESP, and TPM state to baseline hashes"
-	@echo "  make test         Verify S1-S4b TP, surgical S1 (+1/~0), reset, and 10 clean S0 runs (0 FP)"
-	@echo "  make clean-work   Remove work/active/, work/baseline/, and work/scenarios/"
+	@echo "  make test         Run full suite: Authenticode, S1..S5c, audit-2023, drill, reset, 10x S0"
+	@echo "  make clean-work   Remove work/active/, work/baseline/, work/scenarios/, work/exercise/"
 
 build:
 	bash firmware/build_ovmf.sh
@@ -38,11 +44,17 @@ run:
 detect:
 	python3 analyzer/detect.py --active-dir work/active --baseline-dir work/baseline
 
+audit-2023:
+	python3 analyzer/audit_2023.py --vars work/scenarios/OVMF_VARS.s5.fd --esp work/scenarios/esp.s5.img
+
+exercise:
+	python3 exercise/drill.py start --difficulty $(DIFF)
+
 reset:
 	python3 vm/run_vm.py --reset
 
 test:
-	python3 tests/test_stage2.py
+	python3 tests/test_stage3.py
 
 clean-work:
-	rm -rf work/active work/baseline work/scenarios
+	rm -rf work/active work/baseline work/scenarios work/exercise

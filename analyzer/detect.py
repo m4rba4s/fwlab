@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""FWLab Stage 1+2 detector: offline flash/NVRAM/X.509/ESP diff, TPM2 event log replay,
-Host-vs-Guest trust comparison, and per-alert remediation guidance.
+"""FWLab Stage 1+2+3 (P2) detector: offline flash/NVRAM/X.509/dbx/ESP diff,
+TPM2 event log replay, Host-vs-Guest trust comparison, and per-alert remediation.
 """
 
 from __future__ import annotations
@@ -32,9 +32,11 @@ REMEDIATION_MAP: dict[str, str] = {
     "nvram_boot_config_changed": "Remove unauthorized Boot####/Driver#### entries, restore expected BootOrder via `virt-fw-vars` / efibootmgr, and protect firmware setup with password + lockdown.",
     "esp_file_modified": "Restore baseline signed bootloader (/EFI/BOOT/BOOTX64.EFI) onto ESP and investigate write access to /boot/efi.",
     "esp_signature_invalid": "Replace unsigned/tampered EFI binary with one signed by trusted `db` key; keep Secure Boot enabled with SMM_REQUIRE=TRUE.",
-    "secure_boot_blocked_execution": "Expected defensive control: Secure Boot refused unsigned code. Keep incident evidence and restore verified ESP binary.",
-    "secure_boot_db_key_drift": "Audit unauthorized X.509 certificate in `db` (or `KEK`/`PK`), revoke/remove it via signed PK/KEK update or add its hash to `dbx`, and verify PCR[7] returns to baseline.",
+    "secure_boot_blocked_execution": "Expected defensive control: Secure Boot refused unsigned or dbx-revoked code. Keep incident evidence and restore verified ESP binary.",
+    "secure_boot_db_key_drift": "Audit unauthorized or legacy X.509 certificate in `db`/`KEK`/`PK`, rotate to 2023 CA, remove obsolete certs, and verify PCR[7].",
     "secure_boot_disabled": "Re-enable `SecureBootEnable=1` (and verify `SetupMode=0` + `PK` enrolled), then confirm PCR[7] and guest `SecureBoot=1`.",
+    "legacy_signed_loader_unrevoked": "Run `make audit-2023` to verify ESP readiness, upgrade bootloader to 2023 CA signature, then apply `dbx` Authenticode SHA-256 revocation (see S5b/S5c).",
+    "dbx_revocation_active": "Revocation hash added to UEFI `dbx`. Verify modern 2023-signed ESP still boots cleanly (S5c) before fleet rollout.",
     "debugcon_canary_marker": "Investigate firmware debug/serial log marker from unauthorized DXE execution.",
     "guest_volatile_canary_var": "Volatile runtime UEFI variable absent from offline NVRAM confirms early-boot DXE code execution; reflash firmware image and reboot.",
     "tpm_pcr_changed": "Use `tpm2_eventlog` causal event diff to pinpoint the exact boot stage (PCR[0]=FW, PCR[1]=config/boot vars, PCR[4]=boot apps, PCR[7]=Secure Boot policy) before resealing secrets.",
@@ -128,6 +130,24 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
         else []
     )
 
+    cur_dbx_set = set(cur_manifest["vars"].get("dbx_sha256", []))
+    esp_files = cur_manifest.get("esp", {}).get("files", {})
+    legacy_unrevoked: list[str] = []
+    dbx_matched_esp: list[str] = []
+    truly_unsigned: list[dict[str, str]] = []
+    for path, finfo in esp_files.items():
+        if not path.upper().endswith(".EFI") or not finfo.get("present"):
+            continue
+        signers = finfo.get("signers") or []
+        auth_h = str(finfo.get("authenticode_sha256") or "").lower()
+        signer_subjects = [s.get("subject", "") for s in signers]
+        if auth_h and auth_h in cur_dbx_set:
+            dbx_matched_esp.append(f"{path} ({auth_h[:16]}...)")
+        if any("2011" in subj for subj in signer_subjects) and auth_h not in cur_dbx_set:
+            legacy_unrevoked.append(f"{path} (signed by {signer_subjects[0]}, sha256={auth_h[:16]}...)")
+        elif not signers:
+            truly_unsigned.append({"path": path, "detail": finfo.get("sb_detail", "no PKCS#7 signature")})
+
     alerts: list[dict[str, Any]] = []
 
     if cur_manifest["images"]["OVMF_CODE.fd"] != base_manifest["images"]["OVMF_CODE.fd"]:
@@ -140,14 +160,15 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
             }
         )
     if cur_manifest["images"]["OVMF_VARS.fd"] != base_manifest["images"]["OVMF_VARS.fd"]:
-        alerts.append(
-            {
-                "id": "flash_vars_hash_changed",
-                "source": "host_offline",
-                "severity": "high",
-                "detail": "OVMF_VARS.fd SHA-256 changed vs baseline",
-            }
-        )
+        if vars_diff["added"] or vars_diff["removed"] or vars_diff["changed"]:
+            alerts.append(
+                {
+                    "id": "flash_vars_hash_changed",
+                    "source": "host_offline",
+                    "severity": "high",
+                    "detail": "OVMF_VARS.fd SHA-256 changed vs baseline",
+                }
+            )
     if cur_manifest["images"]["esp.img"] != base_manifest["images"]["esp.img"]:
         alerts.append(
             {
@@ -170,14 +191,33 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
                 ),
             }
         )
-    if esp_diff["invalid_signatures"]:
+    if truly_unsigned:
         alerts.append(
             {
                 "id": "esp_signature_invalid",
                 "source": "host_offline_sbverify",
                 "severity": "critical",
-                "detail": "Invalid/missing Authenticode signature vs trusted db.crt: "
-                + ", ".join(f"{s['path']} ({s['detail']})" for s in esp_diff["invalid_signatures"]),
+                "detail": "Unsigned/unverifiable EFI binary: "
+                + ", ".join(f"{s['path']} ({s['detail']})" for s in truly_unsigned),
+            }
+        )
+    if legacy_unrevoked:
+        alerts.append(
+            {
+                "id": "legacy_signed_loader_unrevoked",
+                "source": "host_offline_pe_auth",
+                "severity": "high",
+                "detail": "Legacy CA-2011 signed binary allowed (missing from dbx): " + ", ".join(legacy_unrevoked),
+            }
+        )
+    if vars_diff["dbx_hashes_added"] or dbx_matched_esp:
+        alerts.append(
+            {
+                "id": "dbx_revocation_active",
+                "source": "host_offline_esl_dbx",
+                "severity": "medium",
+                "detail": f"dbx SHA-256 revocations added={len(vars_diff['dbx_hashes_added'])} "
+                f"matching_esp={dbx_matched_esp}",
             }
         )
     if boot_blocked:
@@ -186,7 +226,7 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
                 "id": "secure_boot_blocked_execution",
                 "source": "host_debugcon",
                 "severity": "high",
-                "detail": "OVMF Secure Boot blocked unverified loader: " + "; ".join(cur_meta.get("sb_denial_lines", [])[:3]),
+                "detail": "OVMF Secure Boot blocked execution: " + "; ".join(cur_meta.get("sb_denial_lines", [])[:3]),
             }
         )
     if code_diff["added"]:
@@ -225,14 +265,11 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
                 "id": "nvram_offline_diff",
                 "source": "host_offline_virt_fw_vars",
                 "severity": "high",
-                "detail": f"Offline NVRAM diff: +{len(vars_diff['added'])} -{len(vars_diff['removed'])} ~{len(vars_diff['changed'])}",
+                "detail": f"Offline NVRAM diff (excl. MTC): +{len(vars_diff['added'])} -{len(vars_diff['removed'])} ~{len(vars_diff['changed'])}",
             }
         )
 
-    boot_changed = (
-        vars_diff["baseline_boot_info"] != vars_diff["current_boot_info"]
-    )
-    if boot_changed:
+    if vars_diff["baseline_boot_info"] != vars_diff["current_boot_info"]:
         b_keys = vars_diff["baseline_boot_info"]
         c_keys = vars_diff["current_boot_info"]
         added_k = sorted(set(c_keys) - set(b_keys))
@@ -321,14 +358,18 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
             remediations.append({"alert_id": aid, "action": REMEDIATION_MAP[aid]})
             seen_rem.add(aid)
 
-    if boot_blocked:
+    if boot_blocked and dbx_matched_esp:
+        lesson = "UEFI `dbx` blocked the revoked legacy CA-2011 loader even though Legacy CA-2011 remains in `db`."
+    elif boot_blocked:
         lesson = "Secure Boot blocked execution before Linux could start — offline host inspection (ESP + sbverify + debugcon) is how IR confirms the blocked attack."
+    elif legacy_unrevoked:
+        lesson = "Legacy CA-2011 loader still boots cleanly under SecureBoot=1 until its Authenticode SHA-256 is added to `dbx` or CA-2011 is removed from `db`."
     elif guest_canary_vars:
         lesson = (
             "Volatile BS+RT variable FWLabCanary exists in guest efivarfs but NOT in offline OVMF_VARS.fd; "
             "offline SPI/flash inspection is required to catch firmware-level code injection."
         )
-    elif esp_diff["changed_files"] and not esp_diff["invalid_signatures"]:
+    elif esp_diff["changed_files"] and not truly_unsigned:
         lesson = "Signed alternate bootloader passed Secure Boot cleanly — only PCR[4] + ESP manifest monitoring catches authorized-key abuse or rollback."
     elif vars_diff["cert_diff"]:
         lesson = "Unauthorized CA added to `db` keeps SecureBoot=1 — monitoring PCR[7] + offline ESL/X.509 certificate diffs is mandatory."
@@ -338,6 +379,7 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
     host_vs_guest = {
         "boot_blocked_by_secure_boot": boot_blocked,
         "offline_vars_changed": bool(vars_diff["added"] or vars_diff["removed"] or vars_diff["changed"]),
+        "boot_counter_mtc_changed": bool(vars_diff.get("boot_counter_changed")),
         "guest_new_efivars": new_guest_vars,
         "guest_canary_value": cur_guest.get("efivars_decoded", {}).get("FWLabCanary"),
         "secure_boot_guest": cur_guest.get("efivars_decoded", {}).get("SecureBoot"),
@@ -398,8 +440,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"  - MODIFIED: `{m['current']['name'] or 'unnamed'}` GUID=`{m['current']['guid']}` crc32 `{m['baseline']['crc32']}` -> `{m['current']['crc32']}`")
 
     vd = report["vars_diff"]
-    if vd["added"] or vd["removed"] or vd["changed"] or vd["cert_diff"]:
-        lines.extend(["", "## Offline NVRAM & X.509 SigDB Diff (`virt-fw-vars`)"])
+    if vd["added"] or vd["removed"] or vd["changed"] or vd["cert_diff"] or vd["dbx_hashes_added"]:
+        lines.extend(["", "## Offline NVRAM, X.509 SigDB & dbx Diff (`virt-fw-vars`)"])
         for v in vd["added"]:
             lines.append(f"- VAR ADDED: `{v['name']}` ({v['size']}B)")
         for v in vd["changed"]:
@@ -409,12 +451,21 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(f"- CERT ADDED to `{db_name}`: `{c['subject']}` sha256=`{c['sha256']}`")
             for c in cdiff["removed"]:
                 lines.append(f"- CERT REMOVED from `{db_name}`: `{c['subject']}` sha256=`{c['sha256']}`")
+        for dh in vd["dbx_hashes_added"]:
+            lines.append(f"- DBX HASH ADDED: `{dh}`")
+        if vd.get("boot_counter_changed"):
+            lines.append("- *(Info: `MTC` MonotonicCounter incremented — expected boot counter, excluded from security alerts.)*")
 
     ed = report["esp_diff"]
     if ed["changed_files"] or ed["invalid_signatures"]:
-        lines.extend(["", "## Offline ESP Diff (`mtools` + `sbverify`)"])
+        lines.extend(["", "## Offline ESP Diff (`mtools` + `sbverify` + Authenticode)"])
         for f in ed["changed_files"]:
-            lines.append(f"- FILE CHANGED: `{f['path']}` sha256 `{f['baseline'].get('sha256','')[:16]}...` -> `{f['current'].get('sha256','')[:16]}...` sb_valid=`{f['current'].get('sb_valid')}`")
+            cinfo = f["current"]
+            signers = ", ".join(s.get("subject", "") for s in (cinfo.get("signers") or [])) or "unsigned"
+            lines.append(
+                f"- FILE CHANGED: `{f['path']}` auth_sha256=`{str(cinfo.get('authenticode_sha256',''))[:16]}...` "
+                f"signer=`{signers}`"
+            )
 
     lines.extend(["", "## TPM 2.0 PCR SHA-256 Diff (Measured From Real Event Log)"])
     if report["tpm_diff"].get("note"):
@@ -434,7 +485,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             "",
             "## Host-Offline vs Guest-OS Telemetry",
-            f"- Offline `OVMF_VARS.fd` changed: `{hvg['offline_vars_changed']}`",
+            f"- Offline `OVMF_VARS.fd` changed (excl. MTC): `{hvg['offline_vars_changed']}`",
             f"- New guest `efivarfs` entries: `{hvg['guest_new_efivars']}`",
             f"- Guest `FWLabCanary` value: `{hvg['guest_canary_value']}`",
             f"- Takeaway: {hvg['lesson']}",

@@ -13,12 +13,16 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from analyzer import pe_auth  # noqa: E402
+
 REPO_DIR = Path(__file__).resolve().parent.parent
 UEFIEXTRACT_BIN = REPO_DIR / "work" / "build" / "uefiextract" / "uefiextract"
 LAB_DB_CERT = REPO_DIR / "work" / "keys" / "db.crt"
 
 EFI_CERT_X509_GUID = "a5c059a1-94e4-4aa7-87b5-ab155c2bf072"
+EFI_CERT_SHA256_GUID = "c1c41626-504c-4092-aca9-41f936934328"
 SIGDB_VARS = ("PK", "KEK", "db", "dbx")
+IGNORED_NOISE_VARS = {"MTC"}  # MonotonicCounter increments naturally on every persistent boot
 
 
 def sha256_file(path: Path) -> str:
@@ -109,9 +113,10 @@ def _describe_der_cert(der_bytes: bytes) -> dict[str, str]:
     return {"sha256": fp, "subject": subject or "(unparsed X.509)"}
 
 
-def parse_esl_certs(raw: bytes) -> list[dict[str, str]]:
-    """Parse EFI_SIGNATURE_LIST entries to extract X.509 certificate subjects & SHA-256."""
+def parse_esl_entries(raw: bytes) -> tuple[list[dict[str, str]], list[str]]:
+    """Parse EFI_SIGNATURE_LIST into (x509_certs, sha256_hashes)."""
     certs: list[dict[str, str]] = []
+    sha256_hashes: list[str] = []
     off = 0
     total = len(raw)
     while off + 28 <= total:
@@ -128,8 +133,15 @@ def parse_esl_certs(raw: bytes) -> list[dict[str, str]]:
                 info = _describe_der_cert(payload)
                 info["owner_guid"] = owner
                 certs.append(info)
+            elif sig_type == EFI_CERT_SHA256_GUID and len(payload) == 32:
+                sha256_hashes.append(payload.hex().lower())
             cur += sig_size
         off = end
+    return certs, sha256_hashes
+
+
+def parse_esl_certs(raw: bytes) -> list[dict[str, str]]:
+    certs, _hashes = parse_esl_entries(raw)
     return certs
 
 
@@ -162,6 +174,7 @@ def extract_vars_manifest(ovmf_vars: Path) -> dict[str, Any]:
     doc = json.loads(proc.stdout)
     summary: dict[str, dict[str, Any]] = {}
     sigdbs: dict[str, list[dict[str, str]]] = {}
+    dbx_sha256: list[str] = []
     secure_boot_enable: int | None = None
     boot_info: dict[str, Any] = {}
 
@@ -178,7 +191,10 @@ def extract_vars_manifest(ovmf_vars: Path) -> dict[str, Any]:
             "sha256": hashlib.sha256(raw).hexdigest(),
         }
         if name in SIGDB_VARS:
-            sigdbs[name] = parse_esl_certs(raw)
+            certs, hashes = parse_esl_entries(raw)
+            sigdbs[name] = certs
+            if name == "dbx":
+                dbx_sha256 = sorted(set(hashes))
         elif name == "SecureBootEnable" and raw:
             secure_boot_enable = int(raw[0])
         elif name in {"BootOrder", "DriverOrder"}:
@@ -192,13 +208,14 @@ def extract_vars_manifest(ovmf_vars: Path) -> dict[str, Any]:
         "variable_count": len(summary),
         "variables": dict(sorted(summary.items())),
         "sigdbs": sigdbs,
+        "dbx_sha256": dbx_sha256,
         "secure_boot_enable": secure_boot_enable,
         "boot_info": dict(sorted(boot_info.items())),
     }
 
 
 def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str, Any]:
-    """Inspect FAT32 ESP image offline via mtools + sbverify (zero sudo, zero loop mounts)."""
+    """Inspect FAT32 ESP image offline via mtools + sbverify + PE Authenticode parser."""
     targets = {
         "/EFI/BOOT/BOOTX64.EFI": True,
         "/EFI/FWLAB/VMLINUZ.EFI": True,
@@ -219,19 +236,30 @@ def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str
                 continue
             sb_valid: bool | None = None
             sb_detail = ""
-            if is_efi and db_cert.is_file():
-                vp = subprocess.run(
-                    ["sbverify", "--cert", str(db_cert), str(dst)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                sb_valid = vp.returncode == 0
-                sb_detail = (vp.stdout + vp.stderr).strip().splitlines()[0] if (vp.stdout + vp.stderr).strip() else ""
+            auth_sha256 = ""
+            signers: list[dict[str, str]] = []
+            if is_efi:
+                try:
+                    pe_info = pe_auth.inspect_efi_file(dst)
+                    auth_sha256 = pe_info["authenticode_sha256"]
+                    signers = pe_info["signers"]
+                except Exception as exc:
+                    sb_detail = f"PE parse error: {exc}"
+                if db_cert.is_file():
+                    vp = subprocess.run(
+                        ["sbverify", "--cert", str(db_cert), str(dst)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    sb_valid = vp.returncode == 0
+                    sb_detail = (vp.stdout + vp.stderr).strip().splitlines()[0] if (vp.stdout + vp.stderr).strip() else ""
             files[rel] = {
                 "present": True,
                 "size": dst.stat().st_size,
                 "sha256": sha256_file(dst),
+                "authenticode_sha256": auth_sha256,
+                "signers": signers,
                 "sb_valid": sb_valid,
                 "sb_detail": sb_detail,
             }
@@ -286,12 +314,16 @@ def diff_vars_manifests(base: dict[str, Any], cur: dict[str, Any]) -> dict[str, 
     added = []
     removed = []
     changed = []
+    boot_counter_changed = False
     for k in sorted(set(b_vars) | set(c_vars)):
         if k not in b_vars:
             added.append({"key": k, **c_vars[k]})
         elif k not in c_vars:
             removed.append({"key": k, **b_vars[k]})
         elif b_vars[k].get("sha256") != c_vars[k].get("sha256"):
+            if c_vars[k].get("name") in IGNORED_NOISE_VARS:
+                boot_counter_changed = True
+                continue
             changed.append({"key": k, "baseline": b_vars[k], "current": c_vars[k]})
 
     # Diff X.509 certificates inside PK / KEK / db / dbx
@@ -306,11 +338,17 @@ def diff_vars_manifests(base: dict[str, Any], cur: dict[str, Any]) -> dict[str, 
         if c_add or c_rem:
             cert_diff[db_name] = {"added": c_add, "removed": c_rem}
 
+    b_dbx_h = set(base.get("dbx_sha256", []))
+    c_dbx_h = set(cur.get("dbx_sha256", []))
+
     return {
         "added": added,
         "removed": removed,
         "changed": changed,
+        "boot_counter_changed": boot_counter_changed,
         "cert_diff": cert_diff,
+        "dbx_hashes_added": sorted(c_dbx_h - b_dbx_h),
+        "dbx_hashes_removed": sorted(b_dbx_h - c_dbx_h),
         "baseline_sb_enable": base.get("secure_boot_enable"),
         "current_sb_enable": cur.get("secure_boot_enable"),
         "baseline_boot_info": base.get("boot_info", {}),

@@ -1,0 +1,13 @@
+id: S5
+name: "Legacy CA-2011 Signed Bootloader (Unrevoked — Missing dbx Entry)"
+description: "Loads a bootloader signed by FWLab Legacy UEFI CA 2011 while Secure Boot is enabled and dbx lacks its Authenticode SHA-256 revocation hash. Demonstrates why CA rotation + dbx updates matter."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/scenarios/OVMF_VARS.s5.fd"
+esp_img: "work/scenarios/esp.s5.img"
+expected_alerts:
+  - "flash_vars_hash_changed"
+  - "secure_boot_db_key_drift"
+  - "esp_hash_changed"
+  - "esp_file_modified"
+  - "legacy_signed_loader_unrevoked"
+  - "tpm_pcr_changed"
