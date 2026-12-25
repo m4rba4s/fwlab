@@ -52,6 +52,13 @@ sbsign --key "${KEY_DIR}/db.key" --cert "${KEY_DIR}/db.crt" \
   --output "${GUEST_DIR}/BOOTX64.EFI" "${FW_DIR}/FwLabBoot.unsigned.efi"
 sbverify --cert "${KEY_DIR}/db.crt" "${GUEST_DIR}/BOOTX64.EFI"
 
+SCEN_DIR="${WORK_DIR}/scenarios"
+mkdir -p "${SCEN_DIR}"
+
+sbsign --key "${KEY_DIR}/db.key" --cert "${KEY_DIR}/db.crt" \
+  --output "${GUEST_DIR}/BOOTX64.ALT.EFI" "${FW_DIR}/FwLabBootAlt.unsigned.efi"
+sbverify --cert "${KEY_DIR}/db.crt" "${GUEST_DIR}/BOOTX64.ALT.EFI"
+
 # 3. Build 64 MiB FAT32 ESP image without sudo or loop mounts
 ESP_IMG="${GUEST_DIR}/esp.img"
 rm -f "${ESP_IMG}"
@@ -62,6 +69,16 @@ mcopy -i "${ESP_IMG}" "${GUEST_DIR}/BOOTX64.EFI"       ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "${ESP_IMG}" "${GUEST_DIR}/vmlinuz.signed.efi" ::/EFI/FWLAB/VMLINUZ.EFI
 mcopy -i "${ESP_IMG}" "${GUEST_DIR}/initramfs.img"      ::/EFI/FWLAB/INITRAMFS.IMG
 
-echo "[fwlab] ESP image contents:"
+# 4. S3 tampered ESP (unsigned BOOTX64.EFI — expected to be blocked by OVMF Secure Boot)
+ESP_S3="${SCEN_DIR}/esp.s3.img"
+cp -f "${ESP_IMG}" "${ESP_S3}"
+mcopy -o -i "${ESP_S3}" "${FW_DIR}/FwLabBoot.unsigned.efi" ::/EFI/BOOT/BOOTX64.EFI
+
+# 5. S3b tampered ESP (signed alternate loader — boots under Secure Boot, drifts PCR[4])
+ESP_S3B="${SCEN_DIR}/esp.s3b.img"
+cp -f "${ESP_IMG}" "${ESP_S3B}"
+mcopy -o -i "${ESP_S3B}" "${GUEST_DIR}/BOOTX64.ALT.EFI" ::/EFI/BOOT/BOOTX64.EFI
+
+echo "[fwlab] ESP image contents (baseline):"
 mdir -i "${ESP_IMG}" -/ ::/
-sha256sum "${ESP_IMG}"
+sha256sum "${ESP_IMG}" "${ESP_S3}" "${ESP_S3B}"

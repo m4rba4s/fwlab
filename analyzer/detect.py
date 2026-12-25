@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""FWLab Stage 1 detection, baseline capture, and Host-vs-Guest trust comparison engine."""
+"""FWLab Stage 1+2 detector: offline flash/NVRAM/X.509/ESP diff, TPM2 event log replay,
+Host-vs-Guest trust comparison, and per-alert remediation guidance.
+"""
 
 from __future__ import annotations
 
@@ -23,13 +25,37 @@ ACTIVE_DIR = WORK_DIR / "active"
 CANARY_MARKER = "FWLAB_S1_CANARY_ACTIVE"
 CANARY_VAR_PREFIX = "FWLabCanary"
 
+REMEDIATION_MAP: dict[str, str] = {
+    "flash_code_hash_changed": "Reflash golden signed OVMF_CODE.fd / SPI image and re-run `make reset` + `make detect` to confirm PCR[0] returns to baseline.",
+    "flash_manifest_module_added": "Audit the added FFS GUID/PE32 via UEFIExtract, remove unauthorized DXE driver from FV.DXEFV, rebuild/re-sign firmware image.",
+    "flash_manifest_module_modified": "Compare modified FFS modules against reproducible build artifacts; re-flash verified vendor image.",
+    "nvram_boot_config_changed": "Remove unauthorized Boot####/Driver#### entries, restore expected BootOrder via `virt-fw-vars` / efibootmgr, and protect firmware setup with password + lockdown.",
+    "esp_file_modified": "Restore baseline signed bootloader (/EFI/BOOT/BOOTX64.EFI) onto ESP and investigate write access to /boot/efi.",
+    "esp_signature_invalid": "Replace unsigned/tampered EFI binary with one signed by trusted `db` key; keep Secure Boot enabled with SMM_REQUIRE=TRUE.",
+    "secure_boot_blocked_execution": "Expected defensive control: Secure Boot refused unsigned code. Keep incident evidence and restore verified ESP binary.",
+    "secure_boot_db_key_drift": "Audit unauthorized X.509 certificate in `db` (or `KEK`/`PK`), revoke/remove it via signed PK/KEK update or add its hash to `dbx`, and verify PCR[7] returns to baseline.",
+    "secure_boot_disabled": "Re-enable `SecureBootEnable=1` (and verify `SetupMode=0` + `PK` enrolled), then confirm PCR[7] and guest `SecureBoot=1`.",
+    "debugcon_canary_marker": "Investigate firmware debug/serial log marker from unauthorized DXE execution.",
+    "guest_volatile_canary_var": "Volatile runtime UEFI variable absent from offline NVRAM confirms early-boot DXE code execution; reflash firmware image and reboot.",
+    "tpm_pcr_changed": "Use `tpm2_eventlog` causal event diff to pinpoint the exact boot stage (PCR[0]=FW, PCR[1]=config/boot vars, PCR[4]=boot apps, PCR[7]=Secure Boot policy) before resealing secrets.",
+}
+
 
 def capture_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, Any]:
-    """Freeze a clean S0 run into work/baseline/ with hashes, UEFI manifest, and TPM event log."""
+    """Freeze a clean S0 run into work/baseline/ with hashes, UEFI/NVRAM/ESP manifest, and TPM log."""
     if baseline_dir.exists():
         shutil.rmtree(baseline_dir)
     baseline_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("OVMF_CODE.fd", "OVMF_VARS.fd", "esp.img", "eventlog.bin", "guest_telemetry.json", "ovmf_debug.log", "guest_console.log", "run_meta.json"):
+    for name in (
+        "OVMF_CODE.fd",
+        "OVMF_VARS.fd",
+        "esp.img",
+        "eventlog.bin",
+        "guest_telemetry.json",
+        "ovmf_debug.log",
+        "guest_console.log",
+        "run_meta.json",
+    ):
         src = active_dir / name
         if src.is_file():
             shutil.copy2(src, baseline_dir / name)
@@ -58,31 +84,49 @@ def capture_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, Any]:
 
 
 def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, Any]:
-    """Compare active run against frozen baseline using both offline host and guest telemetry."""
+    """Compare active run against baseline (handles both booted and Secure-Boot-blocked runs)."""
     base_manifest = json.loads((baseline_dir / "manifest.json").read_text(encoding="utf-8"))
     base_events = json.loads((baseline_dir / "eventlog.json").read_text(encoding="utf-8"))
     base_guest = json.loads((baseline_dir / "guest_telemetry.json").read_text(encoding="utf-8"))
     base_hashes = json.loads((baseline_dir / "hashes.json").read_text(encoding="utf-8"))
 
     cur_manifest = fm.build_offline_manifest(active_dir)
-    cur_events = ta.parse_eventlog(active_dir / "eventlog.bin")
-    cur_guest = json.loads((active_dir / "guest_telemetry.json").read_text(encoding="utf-8"))
     cur_meta = json.loads((active_dir / "run_meta.json").read_text(encoding="utf-8"))
+    cur_guest_path = active_dir / "guest_telemetry.json"
+    cur_guest = json.loads(cur_guest_path.read_text(encoding="utf-8")) if cur_guest_path.is_file() else {}
+    boot_blocked = bool(cur_meta.get("boot_blocked_by_secure_boot", False))
 
+    eventlog_path = active_dir / "eventlog.bin"
     base_pcrs = base_hashes["pcr_sha256_replayed"]
-    cur_pcrs = ta.replay_pcrs_sha256(cur_events)
-    replay_mismatches = ta.verify_replay_matches_guest(cur_pcrs, cur_guest.get("pcr_sha256", {}))
+    if eventlog_path.is_file() and eventlog_path.stat().st_size > 0:
+        cur_events = ta.parse_eventlog(eventlog_path)
+        cur_pcrs = ta.replay_pcrs_sha256(cur_events)
+        replay_mismatches = ta.verify_replay_matches_guest(cur_pcrs, cur_guest.get("pcr_sha256", {}))
+        tpm_diff = ta.diff_eventlogs_and_pcrs(base_events, cur_events, base_pcrs, cur_pcrs)
+    else:
+        cur_events = []
+        cur_pcrs = {}
+        replay_mismatches = []
+        tpm_diff = {"changed_pcrs": [], "changed_pcr_indices": [], "note": "No guest eventlog (boot blocked before OS handoff)."}
 
     code_diff = fm.diff_code_manifests(base_manifest["code"], cur_manifest["code"])
     vars_diff = fm.diff_vars_manifests(base_manifest["vars"], cur_manifest["vars"])
-    tpm_diff = ta.diff_eventlogs_and_pcrs(base_events, cur_events, base_pcrs, cur_pcrs)
+    esp_diff = fm.diff_esp_manifests(base_manifest.get("esp", {}), cur_manifest.get("esp", {}))
 
-    debug_text = (active_dir / "ovmf_debug.log").read_text(encoding="utf-8", errors="replace") if (active_dir / "ovmf_debug.log").is_file() else ""
+    debug_text = (
+        (active_dir / "ovmf_debug.log").read_text(encoding="utf-8", errors="replace")
+        if (active_dir / "ovmf_debug.log").is_file()
+        else ""
+    )
     canary_debug_lines = [ln.strip() for ln in debug_text.splitlines() if CANARY_MARKER in ln or "[FWLAB-CANARY-DXE]" in ln]
 
     guest_canary_vars = [v for v in cur_guest.get("efivar_list", []) if v.startswith(CANARY_VAR_PREFIX)]
     base_canary_vars = [v for v in base_guest.get("efivar_list", []) if v.startswith(CANARY_VAR_PREFIX)]
-    new_guest_vars = sorted(set(cur_guest.get("efivar_list", [])) - set(base_guest.get("efivar_list", [])))
+    new_guest_vars = (
+        sorted(set(cur_guest.get("efivar_list", [])) - set(base_guest.get("efivar_list", [])))
+        if cur_guest.get("complete")
+        else []
+    )
 
     alerts: list[dict[str, Any]] = []
 
@@ -110,7 +154,39 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
                 "id": "esp_hash_changed",
                 "source": "host_offline",
                 "severity": "high",
-                "detail": "ESP image SHA-256 changed vs baseline",
+                "detail": f"ESP SHA-256 changed: {base_manifest['images']['esp.img'][:16]}... -> {cur_manifest['images']['esp.img'][:16]}...",
+            }
+        )
+    if esp_diff["changed_files"]:
+        alerts.append(
+            {
+                "id": "esp_file_modified",
+                "source": "host_offline_esp",
+                "severity": "critical",
+                "detail": "Modified ESP file(s): "
+                + ", ".join(
+                    f"{f['path']} ({f['baseline'].get('sha256','')[:12]}... -> {f['current'].get('sha256','')[:12]}...)"
+                    for f in esp_diff["changed_files"]
+                ),
+            }
+        )
+    if esp_diff["invalid_signatures"]:
+        alerts.append(
+            {
+                "id": "esp_signature_invalid",
+                "source": "host_offline_sbverify",
+                "severity": "critical",
+                "detail": "Invalid/missing Authenticode signature vs trusted db.crt: "
+                + ", ".join(f"{s['path']} ({s['detail']})" for s in esp_diff["invalid_signatures"]),
+            }
+        )
+    if boot_blocked:
+        alerts.append(
+            {
+                "id": "secure_boot_blocked_execution",
+                "source": "host_debugcon",
+                "severity": "high",
+                "detail": "OVMF Secure Boot blocked unverified loader: " + "; ".join(cur_meta.get("sb_denial_lines", [])[:3]),
             }
         )
     if code_diff["added"]:
@@ -142,6 +218,7 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
                 + ", ".join(f"{m['current']['name'] or 'unnamed'} ({m['current']['guid']})" for m in code_diff["changed"][:8]),
             }
         )
+
     if vars_diff["added"] or vars_diff["removed"] or vars_diff["changed"]:
         alerts.append(
             {
@@ -151,6 +228,54 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
                 "detail": f"Offline NVRAM diff: +{len(vars_diff['added'])} -{len(vars_diff['removed'])} ~{len(vars_diff['changed'])}",
             }
         )
+
+    boot_changed = (
+        vars_diff["baseline_boot_info"] != vars_diff["current_boot_info"]
+    )
+    if boot_changed:
+        b_keys = vars_diff["baseline_boot_info"]
+        c_keys = vars_diff["current_boot_info"]
+        added_k = sorted(set(c_keys) - set(b_keys))
+        mod_k = sorted(k for k in set(b_keys) & set(c_keys) if b_keys[k] != c_keys[k])
+        alerts.append(
+            {
+                "id": "nvram_boot_config_changed",
+                "source": "host_offline_virt_fw_vars",
+                "severity": "critical",
+                "detail": f"Boot/Driver config drift — added={added_k} modified={mod_k} "
+                f"BootOrder={b_keys.get('BootOrder')}->{c_keys.get('BootOrder')} "
+                f"DriverOrder={b_keys.get('DriverOrder')}->{c_keys.get('DriverOrder')}",
+            }
+        )
+
+    if vars_diff["cert_diff"]:
+        parts = []
+        for db_name, cd in vars_diff["cert_diff"].items():
+            for c in cd["added"]:
+                parts.append(f"+{db_name}[{c['subject']} sha256={c['sha256'][:16]}...]")
+            for c in cd["removed"]:
+                parts.append(f"-{db_name}[{c['subject']} sha256={c['sha256'][:16]}...]")
+        alerts.append(
+            {
+                "id": "secure_boot_db_key_drift",
+                "source": "host_offline_esl_x509",
+                "severity": "critical",
+                "detail": "Secure Boot signature database modified: " + "; ".join(parts),
+            }
+        )
+
+    sb_off_offline = vars_diff["current_sb_enable"] == 0 and vars_diff["baseline_sb_enable"] == 1
+    sb_off_guest = cur_guest.get("complete") and cur_guest.get("efivars_decoded", {}).get("SecureBoot") == 0
+    if sb_off_offline or sb_off_guest:
+        alerts.append(
+            {
+                "id": "secure_boot_disabled",
+                "source": "host_and_guest",
+                "severity": "critical",
+                "detail": f"Secure Boot disabled (offline SecureBootEnable={vars_diff['current_sb_enable']}, guest SecureBoot={cur_guest.get('efivars_decoded', {}).get('SecureBoot')})",
+            }
+        )
+
     if tpm_diff["changed_pcrs"]:
         alerts.append(
             {
@@ -188,48 +313,70 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
             }
         )
 
+    remediations = []
+    seen_rem = set()
+    for a in alerts:
+        aid = a["id"]
+        if aid in REMEDIATION_MAP and aid not in seen_rem:
+            remediations.append({"alert_id": aid, "action": REMEDIATION_MAP[aid]})
+            seen_rem.add(aid)
+
+    if boot_blocked:
+        lesson = "Secure Boot blocked execution before Linux could start — offline host inspection (ESP + sbverify + debugcon) is how IR confirms the blocked attack."
+    elif guest_canary_vars:
+        lesson = (
+            "Volatile BS+RT variable FWLabCanary exists in guest efivarfs but NOT in offline OVMF_VARS.fd; "
+            "offline SPI/flash inspection is required to catch firmware-level code injection."
+        )
+    elif esp_diff["changed_files"] and not esp_diff["invalid_signatures"]:
+        lesson = "Signed alternate bootloader passed Secure Boot cleanly — only PCR[4] + ESP manifest monitoring catches authorized-key abuse or rollback."
+    elif vars_diff["cert_diff"]:
+        lesson = "Unauthorized CA added to `db` keeps SecureBoot=1 — monitoring PCR[7] + offline ESL/X.509 certificate diffs is mandatory."
+    else:
+        lesson = "Offline host manifest and guest telemetry agree with baseline."
+
     host_vs_guest = {
+        "boot_blocked_by_secure_boot": boot_blocked,
         "offline_vars_changed": bool(vars_diff["added"] or vars_diff["removed"] or vars_diff["changed"]),
         "guest_new_efivars": new_guest_vars,
         "guest_canary_value": cur_guest.get("efivars_decoded", {}).get("FWLabCanary"),
         "secure_boot_guest": cur_guest.get("efivars_decoded", {}).get("SecureBoot"),
+        "secure_boot_enable_offline": vars_diff["current_sb_enable"],
         "setup_mode_guest": cur_guest.get("efivars_decoded", {}).get("SetupMode"),
         "pcr_replay_mismatches": replay_mismatches,
-        "lesson": (
-            "Volatile BS+RT variable FWLabCanary exists in guest efivarfs but NOT in offline OVMF_VARS.fd; "
-            "offline SPI/flash inspection is required to catch firmware-level code injection."
-            if guest_canary_vars
-            else "Offline host manifest and guest telemetry agree with baseline."
-        ),
+        "lesson": lesson,
     }
 
-    report = {
+    return {
         "scenario_id": cur_meta.get("scenario_id"),
         "scenario_name": cur_meta.get("scenario_name"),
         "alert_count": len(alerts),
         "alerts": alerts,
+        "remediations": remediations,
         "images_match_baseline": {
             k: cur_manifest["images"][k] == base_manifest["images"][k]
             for k in ("OVMF_CODE.fd", "OVMF_VARS.fd", "esp.img")
         },
         "code_diff": code_diff,
         "vars_diff": vars_diff,
+        "esp_diff": esp_diff,
         "tpm_diff": tpm_diff,
         "pcr_baseline_sha256": {str(i): base_pcrs.get(str(i), "") for i in range(8)},
         "pcr_current_sha256": {str(i): cur_pcrs.get(str(i), "") for i in range(8)},
         "debugcon_canary_lines": canary_debug_lines,
         "host_vs_guest": host_vs_guest,
     }
-    return report
 
 
 def render_markdown(report: dict[str, Any]) -> str:
+    hvg = report["host_vs_guest"]
     lines = [
         f"# FWLab Detection Report — {report['scenario_id']}: {report['scenario_name']}",
         "",
         f"- **Alerts triggered:** `{report['alert_count']}`",
-        f"- **Secure Boot (guest):** `{report['host_vs_guest']['secure_boot_guest']}` (SetupMode=`{report['host_vs_guest']['setup_mode_guest']}`)",
-        f"- **PCR replay mismatches (event log vs guest TPM):** `{report['host_vs_guest']['pcr_replay_mismatches']}`",
+        f"- **Boot blocked by Secure Boot:** `{hvg['boot_blocked_by_secure_boot']}`",
+        f"- **Secure Boot:** offline `SecureBootEnable={hvg['secure_boot_enable_offline']}`, guest `SecureBoot={hvg['secure_boot_guest']}` (SetupMode=`{hvg['setup_mode_guest']}`)",
+        f"- **PCR[0..7] replay mismatches (event log vs guest TPM):** `{hvg['pcr_replay_mismatches']}`",
         f"- **Image hashes match baseline:** `{report['images_match_baseline']}`",
         "",
         "## Alerts",
@@ -240,18 +387,39 @@ def render_markdown(report: dict[str, Any]) -> str:
         for a in report["alerts"]:
             lines.append(f"- **[{a['severity'].upper()}] `{a['id']}`** ({a['source']}): {a['detail']}")
 
-    lines.extend(["", "## Offline Firmware Manifest Diff (`UEFIExtract`)"])
+    lines.extend(["", "## Offline Firmware Manifest Diff (`UEFIExtract`, executable FFS only)"])
     cd = report["code_diff"]
-    lines.append(f"- Modules: baseline `{cd['baseline_count']}` -> current `{cd['current_count']}`")
+    lines.append(f"- Modules: baseline `{cd['baseline_count']}` -> current `{cd['current_count']}` (added=`{len(cd['added'])}`, removed=`{len(cd['removed'])}`, modified=`{len(cd['changed'])}`)")
     for m in cd["added"]:
         lines.append(f"  - ADDED: `{m['name'] or 'unnamed'}` GUID=`{m['guid']}` subtype=`{m['subtype']}` size=`{m['size']}` crc32=`{m['crc32']}`")
     for m in cd["removed"]:
         lines.append(f"  - REMOVED: `{m['name'] or 'unnamed'}` GUID=`{m['guid']}`")
-    for m in cd["changed"]:
+    for m in cd["changed"][:10]:
         lines.append(f"  - MODIFIED: `{m['current']['name'] or 'unnamed'}` GUID=`{m['current']['guid']}` crc32 `{m['baseline']['crc32']}` -> `{m['current']['crc32']}`")
 
+    vd = report["vars_diff"]
+    if vd["added"] or vd["removed"] or vd["changed"] or vd["cert_diff"]:
+        lines.extend(["", "## Offline NVRAM & X.509 SigDB Diff (`virt-fw-vars`)"])
+        for v in vd["added"]:
+            lines.append(f"- VAR ADDED: `{v['name']}` ({v['size']}B)")
+        for v in vd["changed"]:
+            lines.append(f"- VAR CHANGED: `{v['current']['name']}` ({v['baseline']['size']}B -> {v['current']['size']}B)")
+        for db_name, cdiff in vd["cert_diff"].items():
+            for c in cdiff["added"]:
+                lines.append(f"- CERT ADDED to `{db_name}`: `{c['subject']}` sha256=`{c['sha256']}`")
+            for c in cdiff["removed"]:
+                lines.append(f"- CERT REMOVED from `{db_name}`: `{c['subject']}` sha256=`{c['sha256']}`")
+
+    ed = report["esp_diff"]
+    if ed["changed_files"] or ed["invalid_signatures"]:
+        lines.extend(["", "## Offline ESP Diff (`mtools` + `sbverify`)"])
+        for f in ed["changed_files"]:
+            lines.append(f"- FILE CHANGED: `{f['path']}` sha256 `{f['baseline'].get('sha256','')[:16]}...` -> `{f['current'].get('sha256','')[:16]}...` sb_valid=`{f['current'].get('sb_valid')}`")
+
     lines.extend(["", "## TPM 2.0 PCR SHA-256 Diff (Measured From Real Event Log)"])
-    if not report["tpm_diff"]["changed_pcrs"]:
+    if report["tpm_diff"].get("note"):
+        lines.append(f"- {report['tpm_diff']['note']}")
+    elif not report["tpm_diff"]["changed_pcrs"]:
         lines.append("- All PCRs 0..23 match baseline.")
     else:
         for cp in report["tpm_diff"]["changed_pcrs"]:
@@ -266,18 +434,24 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             "",
             "## Host-Offline vs Guest-OS Telemetry",
-            f"- Offline `OVMF_VARS.fd` changed: `{report['host_vs_guest']['offline_vars_changed']}`",
-            f"- New guest `efivarfs` entries: `{report['host_vs_guest']['guest_new_efivars']}`",
-            f"- Guest `FWLabCanary` value: `{report['host_vs_guest']['guest_canary_value']}`",
-            f"- Takeaway: {report['host_vs_guest']['lesson']}",
-            "",
+            f"- Offline `OVMF_VARS.fd` changed: `{hvg['offline_vars_changed']}`",
+            f"- New guest `efivarfs` entries: `{hvg['guest_new_efivars']}`",
+            f"- Guest `FWLabCanary` value: `{hvg['guest_canary_value']}`",
+            f"- Takeaway: {hvg['lesson']}",
         ]
     )
+
+    if report["remediations"]:
+        lines.extend(["", "## Remediation & Re-Verification"])
+        for r in report["remediations"]:
+            lines.append(f"- **`{r['alert_id']}`:** {r['action']}")
+
+    lines.append("")
     return "\n".join(lines)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="FWLab Stage 1 detector & baseline tool")
+    parser = argparse.ArgumentParser(description="FWLab detector & baseline tool")
     parser.add_argument("--capture-baseline", action="store_true")
     parser.add_argument("--active-dir", type=Path, default=ACTIVE_DIR)
     parser.add_argument("--baseline-dir", type=Path, default=BASELINE_DIR)

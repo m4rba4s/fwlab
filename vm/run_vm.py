@@ -185,14 +185,39 @@ def reset_active_to_baseline() -> dict[str, str]:
     return expected["images"]
 
 
+SB_DENIAL_PATTERNS = (
+    "DxeImageVerificationLib:",
+    "The image doesn't pass verification",
+    "Image is not signed",
+    "Security Violation",
+    "Image is not authorized",
+    "[Bds] Unable to boot!",
+)
+
+
+def extract_sb_denial_lines(debug_log: Path) -> list[str]:
+    if not debug_log.is_file():
+        return []
+    text = debug_log.read_text(encoding="utf-8", errors="replace")
+    hits = []
+    for ln in text.splitlines():
+        if any(pat.lower() in ln.lower() for pat in SB_DENIAL_PATTERNS):
+            hits.append(ln.strip())
+    return hits
+
+
 def run_scenario(
     scenario_path: Path,
     out_dir: Path,
     *,
-    timeout_sec: int = 60,
+    timeout_sec: int | None = None,
     keep_tpm_template: bool = True,
 ) -> dict[str, Any]:
+    scenario_path = scenario_path.resolve()
+    out_dir = out_dir.resolve()
     scenario = yaml.safe_load(scenario_path.read_text(encoding="utf-8"))
+    expect_boot_blocked = bool(scenario.get("expect_boot_blocked", False))
+    eff_timeout = int(timeout_sec if timeout_sec is not None else scenario.get("timeout_sec", 60))
     ovmf_code = (REPO_DIR / scenario["ovmf_code"]).resolve()
     ovmf_vars = (REPO_DIR / scenario["ovmf_vars"]).resolve()
     esp_img = (REPO_DIR / scenario["esp_img"]).resolve()
@@ -227,7 +252,8 @@ def run_scenario(
     telem_raw = out_dir / "guest_telemetry.raw"
     eventlog_bin = out_dir / "eventlog.bin"
     telem_json = out_dir / "guest_telemetry.json"
-    for p in (debug_log, console_log, telem_raw, eventlog_bin, tpm_sock):
+    swtpm_log = out_dir / "swtpm.log"
+    for p in (debug_log, console_log, telem_raw, eventlog_bin, tpm_sock, swtpm_log):
         if p.exists():
             p.unlink()
 
@@ -240,7 +266,7 @@ def run_scenario(
         f"type=unixio,path={tpm_sock}",
         "--tpm2",
         "--log",
-        f"file={out_dir / 'swtpm.log'}",
+        f"file={swtpm_log}",
     ]
     accel_args = ["-machine", "q35,smm=on,accel=kvm", "-cpu", "host"]
     if not Path("/dev/kvm").exists() or not os.access("/dev/kvm", os.R_OK | os.W_OK):
@@ -252,7 +278,7 @@ def run_scenario(
         "-m",
         "512M",
         "-smp",
-        "2",
+        "1",  # Single vCPU avoids intermittent QEMU 11.1 + OVMF SMM_REQUIRE AP rendezvous hang at ACPI init
         "-no-reboot",
         "-nographic",
         "-display",
@@ -286,13 +312,13 @@ def run_scenario(
     ]
 
     t0 = time.monotonic()
-    swtpm_proc = subprocess.Popen(swtpm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    swtpm_proc = subprocess.Popen(swtpm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     qemu_rc = -1
     timed_out = False
     try:
         wait_for_socket(tpm_sock, timeout_sec=10.0)
         try:
-            proc = subprocess.run(qemu_cmd, timeout=timeout_sec, capture_output=True, text=True, check=False)
+            proc = subprocess.run(qemu_cmd, timeout=eff_timeout, capture_output=True, text=True, check=False)
             qemu_rc = proc.returncode
             if qemu_rc != 0:
                 (out_dir / "qemu_stderr.log").write_text(proc.stderr or "", encoding="utf-8")
@@ -312,12 +338,24 @@ def run_scenario(
     elapsed = round(time.monotonic() - t0, 3)
     telemetry = parse_guest_telemetry(telem_raw, eventlog_bin)
     telem_json.write_text(json.dumps(telemetry, indent=2) + "\n", encoding="utf-8")
+    sb_denial_lines = extract_sb_denial_lines(debug_log)
+    boot_blocked = bool(
+        (timed_out or not telemetry["complete"])
+        and any(
+            kw in ln.lower()
+            for ln in sb_denial_lines
+            for kw in ("security violation", "access denied", "failed to load", "not authorized", "verification")
+        )
+    )
 
     meta = {
         "scenario_id": scenario["id"],
         "scenario_name": scenario["name"],
         "scenario_path": str(scenario_path.relative_to(REPO_DIR)),
         "expected_alerts": scenario.get("expected_alerts", []),
+        "expect_boot_blocked": expect_boot_blocked,
+        "boot_blocked_by_secure_boot": boot_blocked,
+        "sb_denial_lines": sb_denial_lines[:15],
         "elapsed_sec": elapsed,
         "qemu_rc": qemu_rc,
         "timed_out": timed_out,
@@ -332,8 +370,15 @@ def run_scenario(
     }
     (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
+    if expect_boot_blocked:
+        if telemetry["complete"]:
+            raise RuntimeError(f"SECURITY FAILURE: {scenario['id']} booted into guest instead of being blocked by Secure Boot!")
+        if not boot_blocked:
+            raise RuntimeError(f"{scenario['id']} timed out without Secure Boot denial log in {debug_log}")
+        return meta
+
     if timed_out:
-        raise RuntimeError(f"QEMU timed out after {timeout_sec}s; inspect {debug_log} and {console_log}")
+        raise RuntimeError(f"QEMU timed out after {eff_timeout}s; inspect {debug_log} and {console_log}")
     if qemu_rc != 0:
         raise RuntimeError(f"QEMU exited with rc={qemu_rc}; inspect {out_dir / 'qemu_stderr.log'} and {debug_log}")
     if not telemetry["complete"]:
@@ -345,7 +390,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="FWLab QEMU + swtpm VM runner")
     parser.add_argument("--scenario", type=Path, help="Path to scenario YAML")
     parser.add_argument("--out-dir", type=Path, default=ACTIVE_DIR, help="Run output directory")
-    parser.add_argument("--timeout", type=int, default=60, help="QEMU boot timeout in seconds")
+    parser.add_argument("--timeout", type=int, default=None, help="QEMU boot timeout in seconds")
     parser.add_argument("--reset", action="store_true", help="Reset work/active/ to baseline hashes")
     args = parser.parse_args()
 

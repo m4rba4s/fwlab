@@ -29,3 +29,4 @@
 
 [Components]
   FWLabPkg/FwLabBoot/FwLabBoot.inf
+  FWLabPkg/FwLabBoot/FwLabBootAlt.inf

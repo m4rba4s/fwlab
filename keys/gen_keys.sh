@@ -37,9 +37,10 @@ gen_cert() {
   fi
 }
 
-gen_cert "PK"  "FWLab Platform Key"
-gen_cert "KEK" "FWLab Key Exchange Key"
-gen_cert "db"  "FWLab Signature Database Key"
+gen_cert "PK"       "FWLab Platform Key"
+gen_cert "KEK"      "FWLab Key Exchange Key"
+gen_cert "db"       "FWLab Signature Database Key"
+gen_cert "rogue_db" "FWLab Rogue Attacker DB Key"
 
 echo "[fwlab] Enrolling PK/KEK/db and enabling Secure Boot into OVMF_VARS.enrolled.fd..."
 virt-fw-vars \

@@ -141,20 +141,28 @@ fdf_out = fdf_out.replace(
 print("[fwlab] Generated S1 DSC/FDF in", build_dir)
 PY
 
-# 6. Build S1 OVMF (clean S0 + CanaryDxe)
-if [[ ! -f "${FW_OUT}/OVMF_CODE.s1.fd" ]]; then
-  echo "[fwlab] Building S1 OVMF (+ FWLabPkg/CanaryDxe)..."
+# 6. Build CanaryDxe.ffs via S1 DSC, then inject SURGICALLY into OVMF_CODE.s0.fd via EDK II FMMT
+#    so ZERO unrelated modules are modified and ONLY DXEFV changes in PCR[0].
+CANARY_FFS="${WORKSPACE}/Build/Ovmf3264S1/DEBUG_GCC/FV/Ffs/46574C41-4230-4341-4E41-525930303031CanaryDxe/46574C41-4230-4341-4E41-525930303031.ffs"
+if [[ ! -f "${CANARY_FFS}" ]]; then
+  echo "[fwlab] Building CanaryDxe.ffs..."
   build -p OvmfIa32X64S1.dsc "${OVMF_FLAGS[@]}"
-  cp -f "${WORKSPACE}/Build/Ovmf3264S1/DEBUG_GCC/FV/OVMF_CODE.fd" "${FW_OUT}/OVMF_CODE.s1.fd"
 fi
-echo "[fwlab] S1 OVMF ready: ${FW_OUT}/OVMF_CODE.s1.fd"
+echo "[fwlab] Injecting CanaryDxe.ffs surgically into OVMF_CODE.s0.fd via FMMT (FV3 = DXEFV)..."
+PATH="${EDK2_DIR}/BaseTools/Source/C/bin:${PATH}" \
+PYTHONPATH="${EDK2_DIR}/BaseTools/Source/Python" \
+  python3 "${EDK2_DIR}/BaseTools/Source/Python/FMMT/FMMT.py" \
+  -a "${FW_OUT}/OVMF_CODE.s0.fd" FV3 "${CANARY_FFS}" "${FW_OUT}/OVMF_CODE.s1.fd"
+echo "[fwlab] Surgical S1 OVMF ready: ${FW_OUT}/OVMF_CODE.s1.fd"
 
-# 7. Build FwLabBoot.efi (minimal signed boot loader)
-if [[ ! -f "${FW_OUT}/FwLabBoot.unsigned.efi" ]]; then
-  echo "[fwlab] Building FwLabBoot.efi..."
+# 7. Build FwLabBoot.efi & FwLabBootAlt.efi (minimal signed boot loaders)
+if [[ ! -f "${FW_OUT}/FwLabBoot.unsigned.efi" || ! -f "${FW_OUT}/FwLabBootAlt.unsigned.efi" ]]; then
+  echo "[fwlab] Building FwLabBoot.efi and FwLabBootAlt.efi..."
   build -n "${JOBS}" -a X64 -b RELEASE -t GCC -p FWLabPkg/FWLabPkg.dsc
   cp -f "${WORKSPACE}/Build/FWLabPkg/RELEASE_GCC/X64/FwLabBoot.efi" "${FW_OUT}/FwLabBoot.unsigned.efi"
+  cp -f "${WORKSPACE}/Build/FWLabPkg/RELEASE_GCC/X64/FwLabBootAlt.efi" "${FW_OUT}/FwLabBootAlt.unsigned.efi"
 fi
-echo "[fwlab] FwLabBoot ready: ${FW_OUT}/FwLabBoot.unsigned.efi"
+echo "[fwlab] FwLabBoot ready:    ${FW_OUT}/FwLabBoot.unsigned.efi"
+echo "[fwlab] FwLabBootAlt ready: ${FW_OUT}/FwLabBootAlt.unsigned.efi"
 
-sha256sum "${FW_OUT}/OVMF_CODE.s0.fd" "${FW_OUT}/OVMF_CODE.s1.fd" "${FW_OUT}/OVMF_VARS.empty.fd" "${FW_OUT}/FwLabBoot.unsigned.efi"
+sha256sum "${FW_OUT}/OVMF_CODE.s0.fd" "${FW_OUT}/OVMF_CODE.s1.fd" "${FW_OUT}/OVMF_VARS.empty.fd" "${FW_OUT}/FwLabBoot.unsigned.efi" "${FW_OUT}/FwLabBootAlt.unsigned.efi"

@@ -1,0 +1,28 @@
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = FwLabBootAlt
+  FILE_GUID                      = 46574C41-4230-424F-4F54-303030303032
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  FwLabBoot.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  DevicePathLib
+  MemoryAllocationLib
+  BaseLib
+  DebugLib
+  UefiLib
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+
+[BuildOptions]
+  GCC:*_*_*_CC_FLAGS = -DFWLAB_ALT_LOADER=1

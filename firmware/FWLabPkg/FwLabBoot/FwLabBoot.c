@@ -56,6 +56,9 @@ UefiMain (
   }
 
   DEBUG ((DEBUG_INFO, "[FWLAB-BOOT] Loading %s\n", mKernelPath));
+#ifdef FWLAB_ALT_LOADER
+  DEBUG ((DEBUG_INFO, "[FWLAB-BOOT-ALT] Alternate signed loader active (S3b)\n"));
+#endif
   Status = gBS->LoadImage (
                   TRUE,
                   ImageHandle,

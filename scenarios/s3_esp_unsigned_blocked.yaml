@@ -1,0 +1,13 @@
+id: S3
+name: "ESP Bootloader Tampering (Unsigned — Blocked by Secure Boot)"
+description: "Replaces /EFI/BOOT/BOOTX64.EFI on the ESP with unsigned FwLabBoot.unsigned.efi. OVMF Secure Boot (SMM_REQUIRE + enrolled db) must reject execution."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/firmware/OVMF_VARS.enrolled.fd"
+esp_img: "work/scenarios/esp.s3.img"
+expect_boot_blocked: true
+timeout_sec: 22
+expected_alerts:
+  - "esp_hash_changed"
+  - "esp_file_modified"
+  - "esp_signature_invalid"
+  - "secure_boot_blocked_execution"

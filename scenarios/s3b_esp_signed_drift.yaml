@@ -1,0 +1,10 @@
+id: S3b
+name: "ESP Bootloader Swap (Signed Alternate Loader — PCR[4] Drift)"
+description: "Replaces /EFI/BOOT/BOOTX64.EFI on the ESP with a different loader signed by our trusted db key. Secure Boot allows boot, proving why PCR[4] + ESP manifest monitoring are essential."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/firmware/OVMF_VARS.enrolled.fd"
+esp_img: "work/scenarios/esp.s3b.img"
+expected_alerts:
+  - "esp_hash_changed"
+  - "esp_file_modified"
+  - "tpm_pcr_changed"

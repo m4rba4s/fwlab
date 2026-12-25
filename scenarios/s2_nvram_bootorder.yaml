@@ -1,0 +1,11 @@
+id: S2
+name: "NVRAM BootOrder & Driver#### Persistence"
+description: "Prepends Boot0099 ('FWLab Red Boot Entry') to BootOrder and registers inactive canary Driver0001 + DriverOrder in OVMF_VARS.fd while leaving OVMF_CODE.fd and ESP clean."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/scenarios/OVMF_VARS.s2.fd"
+esp_img: "work/guest/esp.img"
+expected_alerts:
+  - "flash_vars_hash_changed"
+  - "nvram_offline_diff"
+  - "nvram_boot_config_changed"
+  - "tpm_pcr_changed"

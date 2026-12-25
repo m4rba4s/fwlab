@@ -1,0 +1,11 @@
+id: S4
+name: "Secure Boot db Key Injection (Rogue CA)"
+description: "Simulates unauthorized enrollment of an attacker X.509 certificate ('FWLab Rogue Attacker DB Key') into UEFI db while keeping SecureBootEnable=1."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/scenarios/OVMF_VARS.s4.fd"
+esp_img: "work/guest/esp.img"
+expected_alerts:
+  - "flash_vars_hash_changed"
+  - "nvram_offline_diff"
+  - "secure_boot_db_key_drift"
+  - "tpm_pcr_changed"

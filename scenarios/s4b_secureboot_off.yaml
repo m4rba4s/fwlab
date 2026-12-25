@@ -1,0 +1,11 @@
+id: S4b
+name: "Secure Boot Disabled (Policy Drift)"
+description: "Sets SecureBootEnable=0 in OVMF_VARS.fd (simulating physical-access firmware setting change)."
+ovmf_code: "work/firmware/OVMF_CODE.s0.fd"
+ovmf_vars: "work/scenarios/OVMF_VARS.s4b.fd"
+esp_img: "work/guest/esp.img"
+expected_alerts:
+  - "flash_vars_hash_changed"
+  - "nvram_offline_diff"
+  - "secure_boot_disabled"
+  - "tpm_pcr_changed"
