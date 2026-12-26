@@ -20,13 +20,24 @@ from analyzer import flash_manifest as fm  # noqa: E402
 WORK_DIR = REPO_DIR / "work"
 
 
-def audit_migration(vars_path: Path, esp_path: Path) -> dict[str, Any]:
-    vars_m = fm.extract_vars_manifest(vars_path)
-    esp_m = fm.extract_esp_manifest(esp_path)
+def assess_migration(vars_m: dict[str, Any], esp_m: dict[str, Any], *, vars_path: str = "", esp_path: str = "") -> dict[str, Any]:
+    """Pure assessment logic (unit-testable without invoking external binaries)."""
     db_certs = vars_m.get("sigdbs", {}).get("db", [])
     kek_certs = vars_m.get("sigdbs", {}).get("KEK", [])
-    dbx_hashes = set(vars_m.get("dbx_sha256", []))
+    raw_dbx_hashes = list(vars_m.get("dbx_sha256", []))
+    dbx_real_hashes = {
+        h.lower()
+        for h in vars_m.get("dbx_real_sha256", raw_dbx_hashes)
+        if h and h.lower() != fm.EMPTY_SHA256
+    }
+    dbx_placeholder_count = int(
+        vars_m.get(
+            "dbx_placeholder_count",
+            sum(1 for h in raw_dbx_hashes if h and h.lower() == fm.EMPTY_SHA256),
+        )
+    )
     db_subjects = [c.get("subject", "") for c in db_certs]
+    db_fps = {str(c.get("sha256", "")).lower() for c in db_certs if c.get("sha256")}
 
     has_legacy_2011_db = any("2011" in s for s in db_subjects)
     has_modern_2023_db = any(("2011" not in s and "Rogue" not in s) for s in db_subjects)
@@ -38,28 +49,39 @@ def audit_migration(vars_path: Path, esp_path: Path) -> dict[str, Any]:
         if not path.upper().endswith(".EFI") or not info.get("present"):
             continue
         auth_h = str(info.get("authenticode_sha256") or "").lower()
-        signers = [s.get("subject", "") for s in (info.get("signers") or [])]
-        in_dbx = bool(auth_h and auth_h in dbx_hashes)
-        signed_legacy = any("2011" in s for s in signers)
-        signed_modern = any(("2011" not in s and "Rogue" not in s) for s in signers) and bool(signers)
+        signer_objs = info.get("signers") or []
+        signers = [s.get("subject", "") for s in signer_objs]
+        trusted_signers = [
+            s for s in signer_objs if str(s.get("sha256", "")).lower() in db_fps
+        ]
+        in_dbx = bool(auth_h and auth_h in dbx_real_hashes)
+        signed_legacy_trusted = any("2011" in s.get("subject", "") for s in trusted_signers)
+        signed_modern_trusted = any(
+            ("2011" not in s.get("subject", "") and "Rogue" not in s.get("subject", ""))
+            for s in trusted_signers
+        )
 
         if in_dbx:
             current_state = "BLOCKED_BY_DBX"
             post_2023 = "ALREADY_BLOCKED_BY_DBX"
             blocked_now += 1
-        elif not signers:
-            current_state = "UNTRUSTED_OR_UNSIGNED"
+        elif not signer_objs:
+            current_state = "UNSIGNED"
             post_2023 = "WILL_BREAK_UNSIGNED"
             will_break += 1
-        elif signed_legacy and has_legacy_2011_db:
+        elif not trusted_signers:
+            current_state = "UNTRUSTED_SIGNER"
+            post_2023 = "WILL_BREAK_UNTRUSTED_SIGNER"
+            will_break += 1
+        elif signed_modern_trusted:
+            current_state = "ALLOWED_BY_2023_CA"
+            post_2023 = "SAFE_ON_2023_CA"
+        elif signed_legacy_trusted:
             current_state = "ALLOWED_BY_LEGACY_2011_CA"
             post_2023 = "WILL_BREAK_AFTER_2011_REMOVAL"
             will_break += 1
-        elif signed_modern and has_modern_2023_db:
-            current_state = "ALLOWED_BY_2023_CA"
-            post_2023 = "SAFE_ON_2023_CA"
         else:
-            current_state = "ALLOWED_BY_OTHER_DB_CERT" if any(s in db_subjects for s in signers) else "UNTRUSTED_SIGNER"
+            current_state = "ALLOWED_BY_OTHER_DB_CERT"
             post_2023 = "REVIEW_REQUIRED"
 
         binaries.append(
@@ -73,13 +95,18 @@ def audit_migration(vars_path: Path, esp_path: Path) -> dict[str, Any]:
             }
         )
 
+    all_safe_2023 = bool(binaries) and all(
+        b["post_2023_state"] == "SAFE_ON_2023_CA" for b in binaries
+    )
     return {
-        "vars_path": str(vars_path),
-        "esp_path": str(esp_path),
+        "vars_path": vars_path,
+        "esp_path": esp_path,
         "secure_boot_enable": vars_m.get("secure_boot_enable"),
         "kek_certs": [c.get("subject", "") for c in kek_certs],
         "db_certs": db_subjects,
-        "dbx_sha256_count": len(dbx_hashes),
+        "dbx_sha256_count": len(dbx_real_hashes),
+        "dbx_real_revocation_count": len(dbx_real_hashes),
+        "dbx_placeholder_count": dbx_placeholder_count,
         "has_legacy_2011_db": has_legacy_2011_db,
         "has_modern_2023_db": has_modern_2023_db,
         "binaries": binaries,
@@ -87,12 +114,23 @@ def audit_migration(vars_path: Path, esp_path: Path) -> dict[str, Any]:
             "total_efi": len(binaries),
             "will_break_after_2011_removal": will_break,
             "blocked_by_dbx_now": blocked_now,
-            "ready_for_2023_only": will_break == 0 and has_modern_2023_db,
+            "ready_for_2023_only": will_break == 0 and has_modern_2023_db and all_safe_2023,
         },
     }
 
 
+def audit_migration(vars_path: Path, esp_path: Path) -> dict[str, Any]:
+    vars_m = fm.extract_vars_manifest(vars_path)
+    esp_m = fm.extract_esp_manifest(esp_path)
+    return assess_migration(vars_m, esp_m, vars_path=str(vars_path), esp_path=str(esp_path))
+
+
 def render_report(rep: dict[str, Any]) -> str:
+    real_cnt = rep.get("dbx_real_revocation_count", rep["dbx_sha256_count"])
+    ph_cnt = rep.get("dbx_placeholder_count", 0)
+    dbx_line = f"`{real_cnt}` real"
+    if ph_cnt:
+        dbx_line += f" (+`{ph_cnt}` empty SHA-256 placeholder from `virt-fw-vars`)"
     lines = [
         "# FWLab CA-2011 -> CA-2023 & dbx Readiness Audit (Dry-Run)",
         "",
@@ -100,7 +138,7 @@ def render_report(rep: dict[str, Any]) -> str:
         f"- **ESP:** `{rep['esp_path']}`",
         f"- **KEK certs:** `{rep['kek_certs']}`",
         f"- **db certs:** `{rep['db_certs']}`",
-        f"- **dbx SHA-256 revocations:** `{rep['dbx_sha256_count']}`",
+        f"- **dbx SHA-256 revocations:** {dbx_line}",
         "",
         "## ESP Binary Assessment",
     ]

@@ -122,9 +122,8 @@ dsc_out = dsc_out.replace(
     1,
 )
 
-# Resolve relative !include directives inside FDF to OvmfPkg/...
-fdf_out = fdf_src.replace("!include OvmfPkg", "!include OvmfPkg")
 # Keep only insertion of CanaryDxe inside [FV.DXEFV]
+fdf_out = fdf_src
 marker_fdf = "INF  OvmfPkg/PlatformDxe/Platform.inf"
 if marker_fdf not in fdf_out:
     marker_fdf = "INF OvmfPkg/PlatformDxe/Platform.inf"

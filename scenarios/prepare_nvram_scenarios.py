@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare Stage 2 NVRAM scenario images (S2, S4, S4b) from the frozen baseline OVMF_VARS.fd
+"""Prepare NVRAM scenario images (S2, S4, S4b, S5, S5b) from the frozen baseline OVMF_VARS.fd
 so every scenario starts cleanly from post-first-boot state with zero unrelated variable drift.
 """
 

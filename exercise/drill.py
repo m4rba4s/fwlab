@@ -18,7 +18,6 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
 from analyzer import flash_manifest as fm  # noqa: E402
-from analyzer import tpm_audit as ta  # noqa: E402
 from vm import run_vm  # noqa: E402
 
 WORK_DIR = REPO_DIR / "work"
@@ -39,6 +38,19 @@ SCENARIO_POOL: list[tuple[str, str, bool, list[int], str]] = [
     ("S5", "s5_legacy_loader_unrevoked.yaml", True, [4, 7], "Upgrade bootloader to 2023 CA and apply dbx revocation."),
     ("S5b", "s5b_legacy_loader_dbx_revoked.yaml", True, [], "Confirm dbx blocked legacy loader and deploy 2023-signed ESP."),
 ]
+
+
+FIX_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "S0": ("no change", "baseline", "clean", "monitor", "none", "keep"),
+    "S1": ("reflash", "ovmf", "spi", "canary", "dxe", "dxefv", "remove"),
+    "S2": ("bootorder", "boot0099", "driver0001", "driverorder", "nvram", "restore", "remove"),
+    "S3": ("sign", "bootx64", "esp", "restore", "secure boot", "replace"),
+    "S3b": ("bootx64", "esp", "restore", "key", "baseline", "rollback", "signing"),
+    "S4": ("rogue", "remove", "cert", "ca", "db", "pcr", "revoke", "rotate"),
+    "S4b": ("enable", "secureboot", "setupmode", "secure boot", "re-enable"),
+    "S5": ("2023", "dbx", "revoke", "upgrade", "rotate", "legacy", "remove"),
+    "S5b": ("2023", "dbx", "deploy", "upgrade", "esp", "modern", "confirm"),
+}
 
 
 def start_exercise(difficulty: str, seed: int | None, forced_scenario: str | None) -> dict[str, Any]:
@@ -100,6 +112,8 @@ def start_exercise(difficulty: str, seed: int | None, forced_scenario: str | Non
     artifacts = sorted(p.name for p in ART_DIR.iterdir())
     print(f"[fwlab-exercise] Blind scenario started (difficulty={difficulty}, artifacts={artifacts})")
     print(f"  Inspect: {ART_DIR}")
+    if not sanitized_meta["eventlog_present"]:
+        print("  Note:    OS did not start (no eventlog.bin) — inspect run_meta.json, nvram_vars.json, and ovmf_debug.log.")
     print("  Submit:  python3 exercise/drill.py submit --compromised yes|no --scenario <S0..S5b> --pcrs <list> --fix \"...\"")
     return {"difficulty": difficulty, "artifacts": artifacts}
 
@@ -117,7 +131,9 @@ def submit_verdict(compromised_str: str, scenario_guess: str, pcrs_str: str, fix
     score_detect = 40 if guessed_comp == bool(truth["compromised"]) else 0
     score_loc = 30 if guessed_sid.lower() == truth["scenario_id"].lower() else 0
     score_pcr = 20 if guessed_pcrs == expected_pcrs else (10 if guessed_pcrs and set(guessed_pcrs) & set(expected_pcrs) else 0)
-    score_fix = 10 if fix_text.strip() else 0
+    fix_clean = fix_text.strip().lower()
+    expected_keywords = FIX_KEYWORDS.get(truth["scenario_id"], ())
+    score_fix = 10 if (len(fix_clean) >= 8 and any(kw in fix_clean for kw in expected_keywords)) else 0
     total = score_detect + score_loc + score_pcr + score_fix
 
     outcome = "TRUE_POSITIVE" if (truth["compromised"] and guessed_comp) else (

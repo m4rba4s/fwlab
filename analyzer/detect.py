@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FWLab Stage 1+2+3 (P2) detector: offline flash/NVRAM/X.509/dbx/ESP diff,
+"""FWLab detector: offline flash/NVRAM/X.509/dbx/ESP diff,
 TPM2 event log replay, Host-vs-Guest trust comparison, and per-alert remediation.
 """
 
@@ -27,11 +27,15 @@ CANARY_VAR_PREFIX = "FWLabCanary"
 
 REMEDIATION_MAP: dict[str, str] = {
     "flash_code_hash_changed": "Reflash golden signed OVMF_CODE.fd / SPI image and re-run `make reset` + `make detect` to confirm PCR[0] returns to baseline.",
+    "flash_vars_hash_changed": "Inspect offline NVRAM diff (`virt-fw-vars`) to identify changed variables, restore baseline `OVMF_VARS.fd` if unauthorized, and re-verify PCR[1]/PCR[7].",
+    "esp_hash_changed": "Inspect the changed FAT32 ESP image contents offline via `mtools`/`sbverify`; restore golden ESP image if unauthorized.",
     "flash_manifest_module_added": "Audit the added FFS GUID/PE32 via UEFIExtract, remove unauthorized DXE driver from FV.DXEFV, rebuild/re-sign firmware image.",
+    "flash_manifest_module_removed": "Confirm whether firmware module removal matches an intentional vendor update; otherwise reflash golden firmware image.",
     "flash_manifest_module_modified": "Compare modified FFS modules against reproducible build artifacts; re-flash verified vendor image.",
+    "nvram_offline_diff": "Review added/removed/modified EFI variables (excluding expected `MTC` counter) against baseline using `virt-fw-vars`.",
     "nvram_boot_config_changed": "Remove unauthorized Boot####/Driver#### entries, restore expected BootOrder via `virt-fw-vars` / efibootmgr, and protect firmware setup with password + lockdown.",
     "esp_file_modified": "Restore baseline signed bootloader (/EFI/BOOT/BOOTX64.EFI) onto ESP and investigate write access to /boot/efi.",
-    "esp_signature_invalid": "Replace unsigned/tampered EFI binary with one signed by trusted `db` key; keep Secure Boot enabled with SMM_REQUIRE=TRUE.",
+    "esp_signature_invalid": "Replace unsigned, tampered, or untrusted-signer EFI binary with one signed by a trusted `db` key; keep Secure Boot enabled with SMM_REQUIRE=TRUE.",
     "secure_boot_blocked_execution": "Expected defensive control: Secure Boot refused unsigned or dbx-revoked code. Keep incident evidence and restore verified ESP binary.",
     "secure_boot_db_key_drift": "Audit unauthorized or legacy X.509 certificate in `db`/`KEK`/`PK`, rotate to 2023 CA, remove obsolete certs, and verify PCR[7].",
     "secure_boot_disabled": "Re-enable `SecureBootEnable=1` (and verify `SetupMode=0` + `PK` enrolled), then confirm PCR[7] and guest `SecureBoot=1`.",
@@ -40,6 +44,7 @@ REMEDIATION_MAP: dict[str, str] = {
     "debugcon_canary_marker": "Investigate firmware debug/serial log marker from unauthorized DXE execution.",
     "guest_volatile_canary_var": "Volatile runtime UEFI variable absent from offline NVRAM confirms early-boot DXE code execution; reflash firmware image and reboot.",
     "tpm_pcr_changed": "Use `tpm2_eventlog` causal event diff to pinpoint the exact boot stage (PCR[0]=FW, PCR[1]=config/boot vars, PCR[4]=boot apps, PCR[7]=Secure Boot policy) before resealing secrets.",
+    "tpm_replay_mismatch_guest_vs_eventlog": "Treat guest TPM telemetry as untrusted: guest PCR[0..7] values diverge from the TCG2 event log replay. Investigate kernel/agent tampering or truncated event logs.",
 }
 
 
@@ -130,7 +135,17 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
         else []
     )
 
-    cur_dbx_set = set(cur_manifest["vars"].get("dbx_sha256", []))
+    raw_dbx = cur_manifest["vars"].get("dbx_sha256", [])
+    cur_dbx_set = {
+        h.lower()
+        for h in cur_manifest["vars"].get("dbx_real_sha256", raw_dbx)
+        if h and h.lower() != fm.EMPTY_SHA256
+    }
+    cur_db_fps = {
+        str(c.get("sha256", "")).lower()
+        for c in cur_manifest["vars"].get("sigdbs", {}).get("db", [])
+        if c.get("sha256")
+    }
     esp_files = cur_manifest.get("esp", {}).get("files", {})
     legacy_unrevoked: list[str] = []
     dbx_matched_esp: list[str] = []
@@ -141,12 +156,15 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
         signers = finfo.get("signers") or []
         auth_h = str(finfo.get("authenticode_sha256") or "").lower()
         signer_subjects = [s.get("subject", "") for s in signers]
+        trusted_by_db = any(str(s.get("sha256", "")).lower() in cur_db_fps for s in signers)
         if auth_h and auth_h in cur_dbx_set:
             dbx_matched_esp.append(f"{path} ({auth_h[:16]}...)")
-        if any("2011" in subj for subj in signer_subjects) and auth_h not in cur_dbx_set:
-            legacy_unrevoked.append(f"{path} (signed by {signer_subjects[0]}, sha256={auth_h[:16]}...)")
-        elif not signers:
+        if not signers:
             truly_unsigned.append({"path": path, "detail": finfo.get("sb_detail", "no PKCS#7 signature")})
+        elif not trusted_by_db:
+            truly_unsigned.append({"path": path, "detail": f"untrusted signer (not in db): {', '.join(signer_subjects)}"})
+        elif any("2011" in subj for subj in signer_subjects) and auth_h not in cur_dbx_set:
+            legacy_unrevoked.append(f"{path} (signed by {signer_subjects[0]}, sha256={auth_h[:16]}...)")
 
     alerts: list[dict[str, Any]] = []
 
@@ -201,6 +219,7 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
                 + ", ".join(f"{s['path']} ({s['detail']})" for s in truly_unsigned),
             }
         )
+    esp_diff["untrusted_or_unsigned"] = truly_unsigned
     if legacy_unrevoked:
         alerts.append(
             {
@@ -211,12 +230,14 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
             }
         )
     if vars_diff["dbx_hashes_added"] or dbx_matched_esp:
+        ph_cnt = int(vars_diff.get("dbx_placeholder_count", 0))
+        ph_note = f" (excl. {ph_cnt} empty SHA-256 placeholder)" if ph_cnt else ""
         alerts.append(
             {
                 "id": "dbx_revocation_active",
                 "source": "host_offline_esl_dbx",
                 "severity": "medium",
-                "detail": f"dbx SHA-256 revocations added={len(vars_diff['dbx_hashes_added'])} "
+                "detail": f"dbx SHA-256 revocations added={len(vars_diff['dbx_hashes_added'])}{ph_note} "
                 f"matching_esp={dbx_matched_esp}",
             }
         )
@@ -362,6 +383,11 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
         lesson = "UEFI `dbx` blocked the revoked legacy CA-2011 loader even though Legacy CA-2011 remains in `db`."
     elif boot_blocked:
         lesson = "Secure Boot blocked execution before Linux could start — offline host inspection (ESP + sbverify + debugcon) is how IR confirms the blocked attack."
+    elif sb_off_offline or sb_off_guest:
+        lesson = (
+            "Secure Boot is disabled (SecureBootEnable=0 / SecureBoot=0) — unsigned or tampered "
+            "bootloaders can now execute; PCR[7] drifted and Secure Boot must be re-enabled."
+        )
     elif legacy_unrevoked:
         lesson = "Legacy CA-2011 loader still boots cleanly under SecureBoot=1 until its Authenticode SHA-256 is added to `dbx` or CA-2011 is removed from `db`."
     elif guest_canary_vars:
@@ -371,8 +397,18 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
         )
     elif esp_diff["changed_files"] and not truly_unsigned:
         lesson = "Signed alternate bootloader passed Secure Boot cleanly — only PCR[4] + ESP manifest monitoring catches authorized-key abuse or rollback."
+    elif vars_diff["dbx_hashes_added"] and not esp_diff["changed_files"] and not boot_blocked:
+        lesson = (
+            "dbx revocation is active and the modern CA-2023 ESP still boots cleanly with SecureBoot=1 "
+            "— zero collateral outage."
+        )
     elif vars_diff["cert_diff"]:
         lesson = "Unauthorized CA added to `db` keeps SecureBoot=1 — monitoring PCR[7] + offline ESL/X.509 certificate diffs is mandatory."
+    elif vars_diff["baseline_boot_info"] != vars_diff["current_boot_info"]:
+        lesson = (
+            "BootOrder/DriverOrder NVRAM configuration drifted while OVMF_CODE.fd and ESP stayed clean — "
+            "only offline NVRAM inspection and PCR[1] catch boot-order persistence."
+        )
     else:
         lesson = "Offline host manifest and guest telemetry agree with baseline."
 
@@ -440,10 +476,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"  - MODIFIED: `{m['current']['name'] or 'unnamed'}` GUID=`{m['current']['guid']}` crc32 `{m['baseline']['crc32']}` -> `{m['current']['crc32']}`")
 
     vd = report["vars_diff"]
-    if vd["added"] or vd["removed"] or vd["changed"] or vd["cert_diff"] or vd["dbx_hashes_added"]:
+    if vd["added"] or vd["removed"] or vd["changed"] or vd["cert_diff"] or vd["dbx_hashes_added"] or vd["dbx_hashes_removed"]:
         lines.extend(["", "## Offline NVRAM, X.509 SigDB & dbx Diff (`virt-fw-vars`)"])
         for v in vd["added"]:
             lines.append(f"- VAR ADDED: `{v['name']}` ({v['size']}B)")
+        for v in vd["removed"]:
+            lines.append(f"- VAR REMOVED: `{v['name']}` ({v['size']}B)")
         for v in vd["changed"]:
             lines.append(f"- VAR CHANGED: `{v['current']['name']}` ({v['baseline']['size']}B -> {v['current']['size']}B)")
         for db_name, cdiff in vd["cert_diff"].items():
@@ -453,6 +491,12 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(f"- CERT REMOVED from `{db_name}`: `{c['subject']}` sha256=`{c['sha256']}`")
         for dh in vd["dbx_hashes_added"]:
             lines.append(f"- DBX HASH ADDED: `{dh}`")
+        for dh in vd["dbx_hashes_removed"]:
+            lines.append(f"- DBX HASH REMOVED: `{dh}`")
+        if vd.get("dbx_placeholder_count"):
+            lines.append(
+                f"- *(Info: `{vd['dbx_placeholder_count']}` empty SHA-256 placeholder `e3b0c442...` inserted by `virt-fw-vars` excluded from revocation count.)*"
+            )
         if vd.get("boot_counter_changed"):
             lines.append("- *(Info: `MTC` MonotonicCounter incremented — expected boot counter, excluded from security alerts.)*")
 
@@ -466,6 +510,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"- FILE CHANGED: `{f['path']}` auth_sha256=`{str(cinfo.get('authenticode_sha256',''))[:16]}...` "
                 f"signer=`{signers}`"
             )
+        untrusted_paths = {u["path"] for u in ed.get("untrusted_or_unsigned", [])}
+        for u in ed.get("untrusted_or_unsigned", []):
+            lines.append(f"- SIGNATURE INVALID/UNTRUSTED: `{u['path']}` ({u['detail']})")
+        for inv in ed["invalid_signatures"]:
+            if inv["path"] not in untrusted_paths:
+                lines.append(
+                    f"- *(Info: `{inv['path']}` did not match primary `db.crt` alone, "
+                    "but is signed by another certificate enrolled in `db`.)*"
+                )
 
     lines.extend(["", "## TPM 2.0 PCR SHA-256 Diff (Measured From Real Event Log)"])
     if report["tpm_diff"].get("note"):
@@ -510,8 +563,11 @@ def main() -> int:
     parser.add_argument("--require-alerts", action="store_true")
     args = parser.parse_args()
 
+    active_dir = args.active_dir.resolve()
+    baseline_dir = args.baseline_dir.resolve()
+
     if args.capture_baseline:
-        hashes = capture_baseline(args.active_dir.resolve(), args.baseline_dir.resolve())
+        hashes = capture_baseline(active_dir, baseline_dir)
         print(
             f"[fwlab-detect] Baseline captured: modules={hashes['module_count']} "
             f"vars={hashes['variable_count']} SecureBoot={hashes['secure_boot']} "
@@ -521,10 +577,10 @@ def main() -> int:
             print(f"  PCR[{i}] = {hashes['pcr_sha256_replayed'][str(i)]}")
         return 0
 
-    report = detect_against_baseline(args.active_dir.resolve(), args.baseline_dir.resolve())
-    (args.active_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    report = detect_against_baseline(active_dir, baseline_dir)
+    (active_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     md = render_markdown(report)
-    (args.active_dir / "report.md").write_text(md, encoding="utf-8")
+    (active_dir / "report.md").write_text(md, encoding="utf-8")
     print(md)
 
     if args.fail_on_alerts and report["alert_count"] > 0:

@@ -22,6 +22,7 @@ LAB_DB_CERT = REPO_DIR / "work" / "keys" / "db.crt"
 EFI_CERT_X509_GUID = "a5c059a1-94e4-4aa7-87b5-ab155c2bf072"
 EFI_CERT_SHA256_GUID = "c1c41626-504c-4092-aca9-41f936934328"
 SIGDB_VARS = ("PK", "KEK", "db", "dbx")
+EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"  # SHA-256("") placeholder inserted by virt-fw-vars
 IGNORED_NOISE_VARS = {"MTC"}  # MonotonicCounter increments naturally on every persistent boot
 
 
@@ -202,6 +203,9 @@ def extract_vars_manifest(ovmf_vars: Path) -> dict[str, Any]:
         elif name.startswith(("Boot", "Driver")) and len(name) == 8 and name[4:].isalnum():
             boot_info[name] = _decode_load_option_title(raw)
 
+    dbx_real_sha256 = [h for h in dbx_sha256 if h != EMPTY_SHA256]
+    dbx_placeholder_count = sum(1 for h in dbx_sha256 if h == EMPTY_SHA256)
+
     return {
         "image_path": str(ovmf_vars),
         "image_sha256": sha256_file(ovmf_vars),
@@ -209,6 +213,8 @@ def extract_vars_manifest(ovmf_vars: Path) -> dict[str, Any]:
         "variables": dict(sorted(summary.items())),
         "sigdbs": sigdbs,
         "dbx_sha256": dbx_sha256,
+        "dbx_real_sha256": dbx_real_sha256,
+        "dbx_placeholder_count": dbx_placeholder_count,
         "secure_boot_enable": secure_boot_enable,
         "boot_info": dict(sorted(boot_info.items())),
     }
@@ -239,12 +245,14 @@ def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str
             auth_sha256 = ""
             signers: list[dict[str, str]] = []
             if is_efi:
+                pe_error = ""
                 try:
                     pe_info = pe_auth.inspect_efi_file(dst)
                     auth_sha256 = pe_info["authenticode_sha256"]
                     signers = pe_info["signers"]
                 except Exception as exc:
-                    sb_detail = f"PE parse error: {exc}"
+                    pe_error = f"PE parse error: {exc}"
+                    sb_detail = pe_error
                 if db_cert.is_file():
                     vp = subprocess.run(
                         ["sbverify", "--cert", str(db_cert), str(dst)],
@@ -253,7 +261,11 @@ def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str
                         check=False,
                     )
                     sb_valid = vp.returncode == 0
-                    sb_detail = (vp.stdout + vp.stderr).strip().splitlines()[0] if (vp.stdout + vp.stderr).strip() else ""
+                    vp_out = (vp.stdout + vp.stderr).strip()
+                    if vp_out:
+                        sb_detail = vp_out.splitlines()[0]
+                    elif pe_error:
+                        sb_detail = pe_error
             files[rel] = {
                 "present": True,
                 "size": dst.stat().st_size,
@@ -338,8 +350,8 @@ def diff_vars_manifests(base: dict[str, Any], cur: dict[str, Any]) -> dict[str, 
         if c_add or c_rem:
             cert_diff[db_name] = {"added": c_add, "removed": c_rem}
 
-    b_dbx_h = set(base.get("dbx_sha256", []))
-    c_dbx_h = set(cur.get("dbx_sha256", []))
+    b_dbx_h = {h for h in base.get("dbx_real_sha256", base.get("dbx_sha256", [])) if h != EMPTY_SHA256}
+    c_dbx_h = {h for h in cur.get("dbx_real_sha256", cur.get("dbx_sha256", [])) if h != EMPTY_SHA256}
 
     return {
         "added": added,
@@ -349,6 +361,7 @@ def diff_vars_manifests(base: dict[str, Any], cur: dict[str, Any]) -> dict[str, 
         "cert_diff": cert_diff,
         "dbx_hashes_added": sorted(c_dbx_h - b_dbx_h),
         "dbx_hashes_removed": sorted(b_dbx_h - c_dbx_h),
+        "dbx_placeholder_count": int(cur.get("dbx_placeholder_count", sum(1 for h in cur.get("dbx_sha256", []) if h == EMPTY_SHA256))),
         "baseline_sb_enable": base.get("secure_boot_enable"),
         "current_sb_enable": cur.get("secure_boot_enable"),
         "baseline_boot_info": base.get("boot_info", {}),

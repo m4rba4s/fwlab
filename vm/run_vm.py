@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FWLab VM Runner (Stage 1): QEMU q35 + SMM + protected pflash + swtpm TPM 2.0, zero network."""
+"""FWLab VM Runner (local-only): QEMU q35 + SMM + protected pflash + swtpm TPM 2.0, zero network."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -148,7 +149,7 @@ def parse_guest_telemetry(raw_path: Path, eventlog_out: Path) -> dict[str, Any]:
 def wait_for_socket(sock_path: Path, timeout_sec: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        if sock_path.exists():
+        if sock_path.exists() and stat.S_ISSOCK(sock_path.stat().st_mode):
             return
         time.sleep(0.05)
     raise RuntimeError(f"swtpm socket did not appear at {sock_path}")
@@ -209,18 +210,29 @@ def extract_sb_denial_lines(debug_log: Path) -> list[str]:
     return hits
 
 
+def _last_debugcon_line(debug_log: Path) -> str:
+    if not debug_log.is_file():
+        return ""
+    lines = [ln.strip() for ln in debug_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    return lines[-1][:160] if lines else ""
+
+
 def run_scenario(
     scenario_path: Path,
     out_dir: Path,
     *,
     timeout_sec: int | None = None,
+    retries: int | None = None,
     keep_tpm_template: bool = True,
 ) -> dict[str, Any]:
     scenario_path = scenario_path.resolve()
     out_dir = out_dir.resolve()
     scenario = yaml.safe_load(scenario_path.read_text(encoding="utf-8"))
     expect_boot_blocked = bool(scenario.get("expect_boot_blocked", False))
-    eff_timeout = int(timeout_sec if timeout_sec is not None else scenario.get("timeout_sec", 60))
+    has_kvm = Path("/dev/kvm").exists() and os.access("/dev/kvm", os.R_OK | os.W_OK)
+    default_timeout = 25 if has_kvm else 60
+    eff_timeout = int(timeout_sec if timeout_sec is not None else scenario.get("timeout_sec", default_timeout))
+    max_retries = max(0, int(retries if retries is not None else os.environ.get("FWLAB_VM_RETRIES", "2")))
     ovmf_code = (REPO_DIR / scenario["ovmf_code"]).resolve()
     ovmf_vars = (REPO_DIR / scenario["ovmf_vars"]).resolve()
     esp_img = (REPO_DIR / scenario["esp_img"]).resolve()
@@ -235,30 +247,13 @@ def run_scenario(
     active_tpm = out_dir / "tpmstate"
     tpm_sock = out_dir / "swtpm.sock"
 
-    if keep_tpm_template:
-        tmpl = ensure_tpm_template()
-        copy_clean_state(tmpl, active_tpm)
-    elif not active_tpm.is_dir():
-        tmpl = ensure_tpm_template()
-        copy_clean_state(tmpl, active_tpm)
-
-    # Do not copy over self if running in-place
-    if ovmf_code != active_code.resolve():
-        shutil.copy2(ovmf_code, active_code)
-    if ovmf_vars != active_vars.resolve():
-        shutil.copy2(ovmf_vars, active_vars)
-    if esp_img != active_esp.resolve():
-        shutil.copy2(esp_img, active_esp)
-
     debug_log = out_dir / "ovmf_debug.log"
     console_log = out_dir / "guest_console.log"
     telem_raw = out_dir / "guest_telemetry.raw"
     eventlog_bin = out_dir / "eventlog.bin"
     telem_json = out_dir / "guest_telemetry.json"
     swtpm_log = out_dir / "swtpm.log"
-    for p in (debug_log, console_log, telem_raw, eventlog_bin, tpm_sock, swtpm_log):
-        if p.exists():
-            p.unlink()
+    qemu_stderr_log = out_dir / "qemu_stderr.log"
 
     swtpm_cmd = [
         "swtpm",
@@ -266,15 +261,17 @@ def run_scenario(
         "--tpmstate",
         f"dir={active_tpm}",
         "--ctrl",
-        f"type=unixio,path={tpm_sock}",
+        f"type=unixio,path={tpm_sock},terminate",
         "--tpm2",
         "--log",
         f"file={swtpm_log}",
     ]
-    accel_args = ["-machine", "q35,smm=on,accel=kvm", "-cpu", "host"]
-    if not Path("/dev/kvm").exists() or not os.access("/dev/kvm", os.R_OK | os.W_OK):
-        accel_args = ["-machine", "q35,smm=on,accel=tcg", "-cpu", "max"]
-
+    accel_args = (
+        ["-machine", "q35,smm=on,accel=kvm", "-cpu", "host"]
+        if has_kvm
+        else ["-machine", "q35,smm=on,accel=tcg", "-cpu", "max"]
+    )
+    tpm_device = os.environ.get("FWLAB_TPM_DEVICE", "tpm-crb")
     qemu_cmd = [
         "qemu-system-x86_64",
         *accel_args,
@@ -301,7 +298,7 @@ def run_scenario(
         "-tpmdev",
         "emulator,id=tpm0,chardev=chrtpm",
         "-device",
-        "tpm-crb,tpmdev=tpm0",
+        f"{tpm_device},tpmdev=tpm0",
         "-drive",
         f"if=virtio,format=raw,file={active_esp}",
         "-debugcon",
@@ -314,79 +311,123 @@ def run_scenario(
         f"file:{telem_raw}",
     ]
 
-    t0 = time.monotonic()
-    swtpm_proc = subprocess.Popen(swtpm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    qemu_rc = -1
-    timed_out = False
-    try:
-        wait_for_socket(tpm_sock, timeout_sec=10.0)
+    for attempt in range(max_retries + 1):
+        if keep_tpm_template or not active_tpm.is_dir():
+            tmpl = ensure_tpm_template()
+            copy_clean_state(tmpl, active_tpm)
+
+        # Do not copy over self if running in-place
+        if ovmf_code != active_code.resolve():
+            shutil.copy2(ovmf_code, active_code)
+        if ovmf_vars != active_vars.resolve():
+            shutil.copy2(ovmf_vars, active_vars)
+        if esp_img != active_esp.resolve():
+            shutil.copy2(esp_img, active_esp)
+
+        for p in (debug_log, console_log, telem_raw, eventlog_bin, tpm_sock, swtpm_log, qemu_stderr_log):
+            if p.exists():
+                p.unlink()
+
+        t0 = time.monotonic()
+        swtpm_proc = subprocess.Popen(swtpm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        qemu_rc = -1
+        timed_out = False
         try:
-            proc = subprocess.run(qemu_cmd, timeout=eff_timeout, capture_output=True, text=True, check=False)
-            qemu_rc = proc.returncode
-            if qemu_rc != 0:
-                (out_dir / "qemu_stderr.log").write_text(proc.stderr or "", encoding="utf-8")
-        except subprocess.TimeoutExpired:
-            timed_out = True
-    finally:
-        if swtpm_proc.poll() is None:
-            swtpm_proc.send_signal(signal.SIGTERM)
+            wait_for_socket(tpm_sock, timeout_sec=10.0)
             try:
-                swtpm_proc.wait(timeout=5)
+                proc = subprocess.run(qemu_cmd, timeout=eff_timeout, capture_output=True, text=True, check=False)
+                qemu_rc = proc.returncode
+                if qemu_rc != 0:
+                    qemu_stderr_log.write_text(proc.stderr or "", encoding="utf-8")
             except subprocess.TimeoutExpired:
-                swtpm_proc.kill()
-                swtpm_proc.wait(timeout=5)
-        if tpm_sock.exists():
-            tpm_sock.unlink()
+                timed_out = True
+        finally:
+            if swtpm_proc.poll() is None:
+                swtpm_proc.send_signal(signal.SIGTERM)
+                try:
+                    swtpm_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    swtpm_proc.kill()
+                    swtpm_proc.wait(timeout=5)
+            if tpm_sock.exists():
+                tpm_sock.unlink()
 
-    elapsed = round(time.monotonic() - t0, 3)
-    telemetry = parse_guest_telemetry(telem_raw, eventlog_bin)
-    telem_json.write_text(json.dumps(telemetry, indent=2) + "\n", encoding="utf-8")
-    sb_denial_lines = extract_sb_denial_lines(debug_log)
-    boot_blocked = bool(
-        (timed_out or not telemetry["complete"])
-        and any(
-            kw in ln.lower()
-            for ln in sb_denial_lines
-            for kw in ("security violation", "access denied", "failed to load", "not authorized", "verification")
+        elapsed = round(time.monotonic() - t0, 3)
+        telemetry = parse_guest_telemetry(telem_raw, eventlog_bin)
+        telem_json.write_text(json.dumps(telemetry, indent=2) + "\n", encoding="utf-8")
+        sb_denial_lines = extract_sb_denial_lines(debug_log)
+        boot_blocked = bool(
+            (timed_out or not telemetry["complete"])
+            and any(
+                kw in ln.lower()
+                for ln in sb_denial_lines
+                for kw in (
+                    "security violation",
+                    "access denied",
+                    "failed to load",
+                    "not authorized",
+                    "verification",
+                    "found in dbx",
+                    "forbidden",
+                )
+            )
         )
-    )
 
-    meta = {
-        "scenario_id": scenario["id"],
-        "scenario_name": scenario["name"],
-        "scenario_path": str(scenario_path.relative_to(REPO_DIR)),
-        "expected_alerts": scenario.get("expected_alerts", []),
-        "expect_boot_blocked": expect_boot_blocked,
-        "boot_blocked_by_secure_boot": boot_blocked,
-        "sb_denial_lines": sb_denial_lines[:15],
-        "elapsed_sec": elapsed,
-        "qemu_rc": qemu_rc,
-        "timed_out": timed_out,
-        "telemetry_complete": telemetry["complete"],
-        "eventlog_present": telemetry["eventlog_present"],
-        "images_sha256": {
-            "OVMF_CODE.fd": sha256_file(active_code),
-            "OVMF_VARS.fd": sha256_file(active_vars),
-            "esp.img": sha256_file(active_esp),
-        },
-        "debugcon_size": debug_log.stat().st_size if debug_log.is_file() else 0,
-    }
-    (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        meta = {
+            "scenario_id": scenario["id"],
+            "scenario_name": scenario["name"],
+            "scenario_path": str(scenario_path.relative_to(REPO_DIR)),
+            "expected_alerts": scenario.get("expected_alerts", []),
+            "expect_boot_blocked": expect_boot_blocked,
+            "boot_blocked_by_secure_boot": boot_blocked,
+            "sb_denial_lines": sb_denial_lines[:15],
+            "elapsed_sec": elapsed,
+            "qemu_rc": qemu_rc,
+            "timed_out": timed_out,
+            "retries_used": attempt,
+            "telemetry_complete": telemetry["complete"],
+            "eventlog_present": telemetry["eventlog_present"],
+            "images_sha256": {
+                "OVMF_CODE.fd": sha256_file(active_code),
+                "OVMF_VARS.fd": sha256_file(active_vars),
+                "esp.img": sha256_file(active_esp),
+            },
+            "debugcon_size": debug_log.stat().st_size if debug_log.is_file() else 0,
+        }
+        (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-    if expect_boot_blocked:
-        if telemetry["complete"]:
-            raise RuntimeError(f"SECURITY FAILURE: {scenario['id']} booted into guest instead of being blocked by Secure Boot!")
-        if not boot_blocked:
+        if expect_boot_blocked:
+            if telemetry["complete"]:
+                raise RuntimeError(f"SECURITY FAILURE: {scenario['id']} booted into guest instead of being blocked by Secure Boot!")
+            if boot_blocked:
+                return meta
+            if attempt < max_retries:
+                last_dbg = _last_debugcon_line(debug_log)
+                print(
+                    f"[fwlab-vm] WARN: {scenario['id']} hit early OVMF/KVM stall after {eff_timeout}s "
+                    f"(last debugcon: {last_dbg!r}); retrying ({attempt + 1}/{max_retries})...",
+                    file=sys.stderr,
+                )
+                continue
             raise RuntimeError(f"{scenario['id']} timed out without Secure Boot denial log in {debug_log}")
+
+        if timed_out and not telemetry["complete"]:
+            if attempt < max_retries:
+                last_dbg = _last_debugcon_line(debug_log)
+                print(
+                    f"[fwlab-vm] WARN: {scenario['id']} hit early OVMF/KVM stall after {eff_timeout}s "
+                    f"(last debugcon: {last_dbg!r}); retrying ({attempt + 1}/{max_retries})...",
+                    file=sys.stderr,
+                )
+                continue
+            raise RuntimeError(f"QEMU timed out after {eff_timeout}s; inspect {debug_log} and {console_log}")
+        if qemu_rc != 0:
+            raise RuntimeError(f"QEMU exited with rc={qemu_rc}; inspect {qemu_stderr_log} and {debug_log}")
+        if not telemetry["complete"]:
+            raise RuntimeError(f"Guest telemetry incomplete (missing BEGIN/END); inspect {console_log} and {debug_log}")
         return meta
 
-    if timed_out:
-        raise RuntimeError(f"QEMU timed out after {eff_timeout}s; inspect {debug_log} and {console_log}")
-    if qemu_rc != 0:
-        raise RuntimeError(f"QEMU exited with rc={qemu_rc}; inspect {out_dir / 'qemu_stderr.log'} and {debug_log}")
-    if not telemetry["complete"]:
-        raise RuntimeError(f"Guest telemetry incomplete (missing BEGIN/END); inspect {console_log} and {debug_log}")
-    return meta
+    raise RuntimeError(f"{scenario['id']} failed after {max_retries + 1} attempts")
 
 
 def main() -> int:
@@ -394,6 +435,7 @@ def main() -> int:
     parser.add_argument("--scenario", type=Path, help="Path to scenario YAML")
     parser.add_argument("--out-dir", type=Path, default=ACTIVE_DIR, help="Run output directory")
     parser.add_argument("--timeout", type=int, default=None, help="QEMU boot timeout in seconds")
+    parser.add_argument("--retries", type=int, default=None, help="Max retries on early OVMF/KVM stall (default: env FWLAB_VM_RETRIES or 2)")
     parser.add_argument("--reset", action="store_true", help="Reset work/active/ to baseline hashes")
     args = parser.parse_args()
 
@@ -407,7 +449,12 @@ def main() -> int:
     if not args.scenario:
         parser.error("--scenario is required unless --reset is set")
 
-    meta = run_scenario(args.scenario.resolve(), args.out_dir.resolve(), timeout_sec=args.timeout)
+    meta = run_scenario(
+        args.scenario.resolve(),
+        args.out_dir.resolve(),
+        timeout_sec=args.timeout,
+        retries=args.retries,
+    )
     print(
         f"[fwlab-vm] {meta['scenario_id']} finished in {meta['elapsed_sec']}s "
         f"(rc={meta['qemu_rc']}, eventlog={meta['eventlog_present']})"

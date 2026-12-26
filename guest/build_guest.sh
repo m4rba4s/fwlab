@@ -9,9 +9,19 @@ KEY_DIR="${WORK_DIR}/keys"
 FW_DIR="${WORK_DIR}/firmware"
 GUEST_DIR="${WORK_DIR}/guest"
 INITRD_ROOT="${WORK_DIR}/build/initramfs-root"
-HOST_KERNEL="/boot/vmlinuz-7.3.11-300.fc45.x86_64"
+if [[ -n "${FWLAB_KERNEL:-}" ]]; then
+  HOST_KERNEL="${FWLAB_KERNEL}"
+else
+  HOST_KERNEL="$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' ! -name '*rescue*' -readable 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [[ -z "${HOST_KERNEL}" || ! -r "${HOST_KERNEL}" ]]; then
+  echo "[fwlab] ERROR: no readable guest kernel found in /boot/vmlinuz-* (excluding *rescue*)." >&2
+  echo "        Set FWLAB_KERNEL=/path/to/vmlinuz and re-run (see README.md)." >&2
+  exit 1
+fi
+echo "[fwlab] Using guest kernel: ${HOST_KERNEL}"
 
-for req in "${KEY_DIR}/db.key" "${KEY_DIR}/db.crt" "${FW_DIR}/FwLabBoot.unsigned.efi" "${HOST_KERNEL}"; do
+for req in "${KEY_DIR}/db.key" "${KEY_DIR}/db.crt" "${FW_DIR}/FwLabBoot.unsigned.efi" "${FW_DIR}/FwLabBootAlt.unsigned.efi" "${HOST_KERNEL}"; do
   if [[ ! -f "${req}" ]]; then
     echo "[fwlab] ERROR: missing prerequisite ${req}" >&2
     exit 1

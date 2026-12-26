@@ -14,10 +14,10 @@ SCENARIO_FILE := $(if $(filter 1,$(S)),scenarios/s1_canary_dxe.yaml,\
                  $(if $(filter 5c,$(S)),scenarios/s5c_modern_2023_after_dbx.yaml,\
                  scenarios/s0_baseline.yaml)))))))))
 
-.PHONY: help build baseline run detect reset audit-2023 exercise test clean-work
+.PHONY: help build baseline run detect reset audit-2023 exercise test-unit test clean-work
 
 help:
-	@echo "FWLab P0+P1+P2 (local-only, zero sudo, zero guest network):"
+	@echo "FWLab (local-only, zero sudo, zero guest network):"
 	@echo "  make build        Build UEFIExtract, OVMF S0, surgical FMMT S1, FwLabBoot(+Alt), keys, ESPs"
 	@echo "  make baseline     Run S0, freeze baseline, and derive S2/S4/S4b/S5/S5b NVRAM images"
 	@echo "  make run S=<id>   Run scenario: 0 | 1 | 2 | 3 | 3b | 4 | 4b | 5 | 5b | 5c"
@@ -25,7 +25,8 @@ help:
 	@echo "  make audit-2023   Dry-run CA-2011 -> CA-2023 & dbx readiness audit on ESP/NVRAM"
 	@echo "  make exercise     Start blind purple-team drill (DIFF=easy|hard)"
 	@echo "  make reset        Restore work/active/ flash, ESP, and TPM state to baseline hashes"
-	@echo "  make test         Run full suite: Authenticode, S1..S5c, audit-2023, drill, reset, 10x S0"
+	@echo "  make test-unit    Run fast offline unit & negative tests (no QEMU required)"
+	@echo "  make test         Run unit tests + full live suite (S1..S5c, audit-2023, drill, reset, 10x S0)"
 	@echo "  make clean-work   Remove work/active/, work/baseline/, work/scenarios/, work/exercise/"
 
 build:
@@ -53,7 +54,11 @@ exercise:
 reset:
 	python3 vm/run_vm.py --reset
 
+test-unit:
+	python3 tests/test_unit.py
+
 test:
+	python3 tests/test_unit.py
 	python3 tests/test_stage3.py
 
 clean-work:

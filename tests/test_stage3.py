@@ -93,29 +93,38 @@ def main() -> int:
         if label == "S5" and "esp_signature_invalid" in ids:
             print("[fwlab-test] FAIL S5: legacy CA-2011 binary falsely flagged as unsigned!", file=sys.stderr)
             return 1
+        if label == "S5c":
+            lesson = rep["host_vs_guest"]["lesson"]
+            if "CA-2023" not in lesson or "zero collateral outage" not in lesson:
+                print(f"[fwlab-test] FAIL S5c: unexpected takeaway: {lesson}", file=sys.stderr)
+                return 1
         if label == "S1":
             if len(rep["code_diff"]["added"]) != 1 or len(rep["code_diff"]["changed"]) != 0:
                 print("[fwlab-test] FAIL S1: expected +1/~0 surgical diff", file=sys.stderr)
                 return 1
 
-    # 2. Verify CA-2011 -> CA-2023 dry-run auditor
+    # 2. Verify CA-2011 -> CA-2023 dry-run auditor (incl. real vs empty-SHA256 dbx placeholder)
     aud_s5 = audit_2023.audit_migration(WORK_DIR / "scenarios" / "OVMF_VARS.s5.fd", WORK_DIR / "scenarios" / "esp.s5.img")
     aud_s5b = audit_2023.audit_migration(WORK_DIR / "scenarios" / "OVMF_VARS.s5b.fd", WORK_DIR / "scenarios" / "esp.s5.img")
     aud_s5c = audit_2023.audit_migration(WORK_DIR / "scenarios" / "OVMF_VARS.s5b.fd", WORK_DIR / "guest" / "esp.img")
     assert aud_s5["summary"]["will_break_after_2011_removal"] == 1 and not aud_s5["summary"]["ready_for_2023_only"]
+    assert aud_s5["dbx_real_revocation_count"] == 0 and aud_s5["dbx_placeholder_count"] == 1
     assert aud_s5b["summary"]["blocked_by_dbx_now"] == 1
+    assert aud_s5b["dbx_real_revocation_count"] == 1 and aud_s5b["dbx_placeholder_count"] == 1
     assert aud_s5c["summary"]["ready_for_2023_only"] is True
-    print("[fwlab-test] audit_2023 dry-run verified OK (S5=will_break, S5b=blocked_by_dbx, S5c=ready).")
+    print("[fwlab-test] audit_2023 dry-run verified OK (S5=will_break/0-real-dbx, S5b=blocked_by_dbx/1-real-dbx, S5c=ready).")
 
-    # 3. Verify blind exercise mode (no ground truth leak + scoring)
+    # 3. Verify blind exercise mode (no ground truth leak + strict remediation scoring)
     drill.start_exercise("hard", seed=42, forced_scenario="S4")
     s_meta = json.loads((WORK_DIR / "exercise" / "artifacts" / "run_meta.json").read_text(encoding="utf-8"))
     assert "scenario_id" not in s_meta and "expected_alerts" not in s_meta, "Ground truth leaked in artifacts!"
     res_ok = drill.submit_verdict("yes", "S4", "7", "Remove rogue CA from db and verify PCR[7].")
+    res_junk = drill.submit_verdict("yes", "S4", "7", "x")
     res_bad = drill.submit_verdict("no", "S0", "", "")
     assert res_ok["score"] == 100 and res_ok["outcome"] == "TRUE_POSITIVE"
+    assert res_junk["score"] == 90 and res_junk["breakdown"]["remediation"] == "0/10"
     assert res_bad["score"] == 0 and res_bad["outcome"] == "FALSE_NEGATIVE"
-    print("[fwlab-test] Blind exercise mode verified OK (no leak, 100/100 TP, 0/100 FN).")
+    print("[fwlab-test] Blind exercise mode verified OK (no leak, 100/100 TP, junk fix 0/10, 0/100 FN).")
 
     # 4. Reset SHA-256 + 10 clean S0 runs
     restored = run_vm.reset_active_to_baseline()
