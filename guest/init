@@ -27,6 +27,17 @@ emit() {
   printf '%s\n' "$1" > "$TELEM"
 }
 
+stty -F "$TELEM" raw -echo 2>/dev/null || true
+
+# Open COM2 read+write BEFORE requesting nonce so the 8250 RX buffer never drops the host reply
+NONCE=""
+exec 3<>"$TELEM"
+printf '===FWLAB_NONCE_REQ===\n' >&3
+if IFS= read -r -t 3 RAW_NONCE <&3; then
+  NONCE="$(printf '%s' "$RAW_NONCE" | tr -d '\r\n ')"
+fi
+exec 3>&-
+
 emit "===FWLAB_BEGIN==="
 emit "KERNEL:$(uname -r)"
 
@@ -36,6 +47,30 @@ if [ -r /sys/kernel/security/tpm0/binary_bios_measurements ]; then
   emit "EVENTLOG_B64:${b64}"
 else
   emit "EVENTLOG_B64:MISSING"
+fi
+
+# 1b. Cryptographic TPM2 quote over PCR[0..7] signed by persistent AK 0x81010002 with host nonce
+if [ -z "$NONCE" ]; then
+  emit "TPM_QUOTE_ERR:no_nonce_received"
+elif [ ! -c /dev/tpmrm0 ]; then
+  emit "TPM_QUOTE_ERR:no_tpmrm0_device"
+elif [ ! -x /bin/tpm2_quote ]; then
+  emit "TPM_QUOTE_ERR:no_tpm2_quote_bin"
+elif TPM2TOOLS_TCTI=device:/dev/tpmrm0 /bin/tpm2_quote \
+  -c 0x81010002 \
+  -l sha256:0,1,2,3,4,5,6,7 \
+  -q "$NONCE" \
+  -m /tmp/quote.msg \
+  -s /tmp/quote.sig \
+  -o /tmp/quote.pcr \
+  -g sha256 >/dev/null 2>/tmp/quote.err; then
+  emit "TPM_QUOTE_NONCE:${NONCE}"
+  emit "TPM_QUOTE_MSG_B64:$(base64 /tmp/quote.msg | tr -d '\r\n')"
+  emit "TPM_QUOTE_SIG_B64:$(base64 /tmp/quote.sig | tr -d '\r\n')"
+  emit "TPM_QUOTE_PCR_B64:$(base64 /tmp/quote.pcr | tr -d '\r\n')"
+else
+  qerr="$(head -n 1 /tmp/quote.err 2>/dev/null | tr -d '\r\n')"
+  emit "TPM_QUOTE_ERR:${qerr:-tpm2_quote failed}"
 fi
 
 # 2. TPM2 PCR SHA-256 bank (0..23)

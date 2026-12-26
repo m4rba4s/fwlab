@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import shutil
 import sys
 import time
@@ -42,15 +43,45 @@ SCENARIO_POOL: list[tuple[str, str, bool, list[int], str]] = [
 
 FIX_KEYWORDS: dict[str, tuple[str, ...]] = {
     "S0": ("no change", "baseline", "clean", "monitor", "none", "keep"),
-    "S1": ("reflash", "ovmf", "spi", "canary", "dxe", "dxefv", "remove"),
+    "S1": ("reflash", "ovmf", "spi", "dxe", "dxefv", "remove"),
     "S2": ("bootorder", "boot0099", "driver0001", "driverorder", "nvram", "restore", "remove"),
-    "S3": ("sign", "bootx64", "esp", "restore", "secure boot", "replace"),
+    "S3": ("sign", "signed", "bootx64", "esp", "restore", "secure boot", "replace"),
     "S3b": ("bootx64", "esp", "restore", "key", "baseline", "rollback", "signing"),
-    "S4": ("rogue", "remove", "cert", "ca", "db", "pcr", "revoke", "rotate"),
+    "S4": ("certificate", "cert", "x509", "x.509", "ca", "db", "sigdb", "revoke", "rotate", "unauthorized"),
     "S4b": ("enable", "secureboot", "setupmode", "secure boot", "re-enable"),
     "S5": ("2023", "dbx", "revoke", "upgrade", "rotate", "legacy", "remove"),
     "S5b": ("2023", "dbx", "deploy", "upgrade", "esp", "modern", "confirm"),
 }
+
+
+def sanitize_exercise_artifacts(art_dir: Path, rng: random.Random) -> None:
+    """Replace telltale scenario names in blind exercise artifacts with neutral random identifiers."""
+    ca_tag = f"{rng.randrange(0x10000):04X}"
+    var_tag = f"{rng.randrange(0x10000):04X}"
+    mod_tag = f"{rng.randrange(0x10000):04X}"
+    boot_tag = f"{rng.randrange(0x10000):04X}"
+    drv_tag = f"{rng.randrange(0x10000):04X}"
+    replacements = [
+        ("FWLab Rogue Attacker DB Key", f"OEM Partner Signing CA {ca_tag}"),
+        ("FWLAB-CANARY-DXE", f"DXE-EXT-{mod_tag}"),
+        ("FWLAB_S1_CANARY_ACTIVE", f"EXT_INIT_{mod_tag}"),
+        ("FWLAB_S1_CANARY_V1", f"EXT_STATE_{var_tag}"),
+        ("FWLabCanary", f"PlatformRt{var_tag}"),
+        ("CanaryDxe", f"ExtDrv{mod_tag}"),
+        ("FWLab Red Boot Entry", f"UEFI OS Loader {boot_tag}"),
+        ("FWLab Canary Driver", f"Aux Bus Driver {drv_tag}"),
+        ("rogue", "external"),
+        ("attacker", "third-party"),
+        ("canary", "aux"),
+    ]
+    for fname in ("nvram_vars.json", "guest_telemetry.json", "ovmf_debug.log"):
+        fpath = art_dir / fname
+        if not fpath.is_file():
+            continue
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        for needle, repl in replacements:
+            text = re.sub(re.escape(needle), repl, text, flags=re.IGNORECASE)
+        fpath.write_text(text, encoding="utf-8")
 
 
 def start_exercise(difficulty: str, seed: int | None, forced_scenario: str | None) -> dict[str, Any]:
@@ -91,6 +122,7 @@ def start_exercise(difficulty: str, seed: int | None, forced_scenario: str | Non
             shutil.copy2(src, ART_DIR / fn)
     vars_json = fm.extract_vars_manifest(run_dir / "OVMF_VARS.fd")
     (ART_DIR / "nvram_vars.json").write_text(json.dumps(vars_json, indent=2) + "\n", encoding="utf-8")
+    sanitize_exercise_artifacts(ART_DIR, rng)
 
     if difficulty == "easy":
         for fn in ("OVMF_CODE.fd", "OVMF_VARS.fd", "esp.img"):
@@ -133,7 +165,14 @@ def submit_verdict(compromised_str: str, scenario_guess: str, pcrs_str: str, fix
     score_pcr = 20 if guessed_pcrs == expected_pcrs else (10 if guessed_pcrs and set(guessed_pcrs) & set(expected_pcrs) else 0)
     fix_clean = fix_text.strip().lower()
     expected_keywords = FIX_KEYWORDS.get(truth["scenario_id"], ())
-    score_fix = 10 if (len(fix_clean) >= 8 and any(kw in fix_clean for kw in expected_keywords)) else 0
+    score_fix = (
+        10
+        if (
+            len(fix_clean) >= 8
+            and any(re.search(rf"\b{re.escape(kw)}\b", fix_clean) for kw in expected_keywords)
+        )
+        else 0
+    )
     total = score_detect + score_loc + score_pcr + score_fix
 
     outcome = "TRUE_POSITIVE" if (truth["compromised"] and guessed_comp) else (

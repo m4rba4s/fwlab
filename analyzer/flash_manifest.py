@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import shutil
@@ -114,7 +115,25 @@ def _describe_der_cert(der_bytes: bytes) -> dict[str, str]:
     return {"sha256": fp, "subject": subject or "(unparsed X.509)"}
 
 
-def parse_esl_entries(raw: bytes) -> tuple[list[dict[str, str]], list[str]]:
+def _der_to_pem(der_bytes: bytes) -> str:
+    b64 = base64.b64encode(der_bytes).decode("ascii")
+    lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
+    return "-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) + "\n-----END CERTIFICATE-----\n"
+
+
+def _pem_cert_info(pem_text: str) -> dict[str, str]:
+    der_bytes = subprocess.run(
+        ["openssl", "x509", "-outform", "DER"],
+        input=pem_text.encode("utf-8"),
+        capture_output=True,
+        check=True,
+    ).stdout
+    info = _describe_der_cert(der_bytes)
+    info["pem"] = pem_text
+    return info
+
+
+def parse_esl_entries(raw: bytes, *, include_pem: bool = False) -> tuple[list[dict[str, str]], list[str]]:
     """Parse EFI_SIGNATURE_LIST into (x509_certs, sha256_hashes)."""
     certs: list[dict[str, str]] = []
     sha256_hashes: list[str] = []
@@ -133,12 +152,72 @@ def parse_esl_entries(raw: bytes) -> tuple[list[dict[str, str]], list[str]]:
             if sig_type == EFI_CERT_X509_GUID:
                 info = _describe_der_cert(payload)
                 info["owner_guid"] = owner
+                if include_pem:
+                    info["pem"] = _der_to_pem(payload)
                 certs.append(info)
             elif sig_type == EFI_CERT_SHA256_GUID and len(payload) == 32:
                 sha256_hashes.append(payload.hex().lower())
             cur += sig_size
         off = end
     return certs, sha256_hashes
+
+
+def extract_db_certs_pem(ovmf_vars: Path) -> list[dict[str, str]]:
+    """Extract enrolled UEFI `db` X.509 certificates as PEM dicts for real `sbverify` validation."""
+    proc = subprocess.run(
+        ["virt-fw-vars", "-i", str(ovmf_vars), "--output-json", "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    doc = json.loads(proc.stdout)
+    out: list[dict[str, str]] = []
+    for entry in doc.get("variables", []):
+        if str(entry.get("name", "")) != "db":
+            continue
+        data_hex = str(entry.get("data", ""))
+        raw = bytes.fromhex(data_hex) if data_hex else b""
+        certs, _hashes = parse_esl_entries(raw, include_pem=True)
+        out.extend(certs)
+    return out
+
+
+def verify_efi_against_db_certs(efi_path: Path, db_certs_pem: list[dict[str, str]]) -> dict[str, Any]:
+    """Cryptographically verify a PE/COFF EFI binary using `sbverify` against every cert in `db`."""
+    verified: list[dict[str, str]] = []
+    errors: list[str] = []
+    if not db_certs_pem:
+        return {"sb_valid": False, "verified_db_certs": [], "sb_detail": "no certificates enrolled in db"}
+    with tempfile.TemporaryDirectory(prefix="fwlab-sbv-") as td:
+        for idx, cert in enumerate(db_certs_pem):
+            pem = cert.get("pem", "")
+            if not pem:
+                continue
+            cert_file = Path(td) / f"db_{idx}.pem"
+            cert_file.write_text(pem, encoding="utf-8")
+            vp = subprocess.run(
+                ["sbverify", "--cert", str(cert_file), str(efi_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if vp.returncode == 0:
+                verified.append({"sha256": str(cert.get("sha256", "")).lower(), "subject": str(cert.get("subject", ""))})
+            else:
+                vp_out = (vp.stdout + vp.stderr).strip()
+                if vp_out:
+                    errors.append(vp_out.splitlines()[0])
+    if verified:
+        return {
+            "sb_valid": True,
+            "verified_db_certs": verified,
+            "sb_detail": "Signature verification OK",
+        }
+    return {
+        "sb_valid": False,
+        "verified_db_certs": [],
+        "sb_detail": errors[0] if errors else "Signature verification failed against all db certs",
+    }
 
 
 def parse_esl_certs(raw: bytes) -> list[dict[str, str]]:
@@ -220,13 +299,20 @@ def extract_vars_manifest(ovmf_vars: Path) -> dict[str, Any]:
     }
 
 
-def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str, Any]:
-    """Inspect FAT32 ESP image offline via mtools + sbverify + PE Authenticode parser."""
+def extract_esp_manifest(
+    esp_img: Path,
+    db_cert: Path = LAB_DB_CERT,
+    db_certs_pem: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Inspect FAT32 ESP image offline via mtools + per-cert `sbverify` + PE Authenticode parser."""
     targets = {
         "/EFI/BOOT/BOOTX64.EFI": True,
         "/EFI/FWLAB/VMLINUZ.EFI": True,
         "/EFI/FWLAB/INITRAMFS.IMG": False,
     }
+    effective_db_certs = db_certs_pem
+    if effective_db_certs is None and db_cert.is_file():
+        effective_db_certs = [_pem_cert_info(db_cert.read_text(encoding="utf-8"))]
     files: dict[str, dict[str, Any]] = {}
     with tempfile.TemporaryDirectory(prefix="fwlab-esp-") as td:
         for rel, is_efi in targets.items():
@@ -238,10 +324,17 @@ def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str
                 check=False,
             )
             if proc.returncode != 0 or not dst.is_file():
-                files[rel] = {"present": False, "size": 0, "sha256": "", "sb_valid": False if is_efi else None}
+                files[rel] = {
+                    "present": False,
+                    "size": 0,
+                    "sha256": "",
+                    "sb_valid": False if is_efi else None,
+                    "verified_db_certs": [],
+                }
                 continue
             sb_valid: bool | None = None
             sb_detail = ""
+            verified_db_certs: list[dict[str, str]] = []
             auth_sha256 = ""
             signers: list[dict[str, str]] = []
             if is_efi:
@@ -253,19 +346,17 @@ def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str
                 except Exception as exc:
                     pe_error = f"PE parse error: {exc}"
                     sb_detail = pe_error
-                if db_cert.is_file():
-                    vp = subprocess.run(
-                        ["sbverify", "--cert", str(db_cert), str(dst)],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    sb_valid = vp.returncode == 0
-                    vp_out = (vp.stdout + vp.stderr).strip()
-                    if vp_out:
-                        sb_detail = vp_out.splitlines()[0]
+                if effective_db_certs is not None:
+                    vres = verify_efi_against_db_certs(dst, effective_db_certs)
+                    sb_valid = vres["sb_valid"]
+                    verified_db_certs = vres["verified_db_certs"]
+                    if vres["sb_detail"]:
+                        sb_detail = vres["sb_detail"]
                     elif pe_error:
                         sb_detail = pe_error
+                else:
+                    sb_valid = False
+                    sb_detail = pe_error or "no db certificate available for verification"
             files[rel] = {
                 "present": True,
                 "size": dst.stat().st_size,
@@ -273,6 +364,7 @@ def extract_esp_manifest(esp_img: Path, db_cert: Path = LAB_DB_CERT) -> dict[str
                 "authenticode_sha256": auth_sha256,
                 "signers": signers,
                 "sb_valid": sb_valid,
+                "verified_db_certs": verified_db_certs,
                 "sb_detail": sb_detail,
             }
     return {
@@ -286,6 +378,7 @@ def build_offline_manifest(run_dir: Path) -> dict[str, Any]:
     code_path = run_dir / "OVMF_CODE.fd"
     vars_path = run_dir / "OVMF_VARS.fd"
     esp_path = run_dir / "esp.img"
+    db_certs_pem = extract_db_certs_pem(vars_path)
     return {
         "images": {
             "OVMF_CODE.fd": sha256_file(code_path),
@@ -294,7 +387,7 @@ def build_offline_manifest(run_dir: Path) -> dict[str, Any]:
         },
         "code": extract_code_manifest(code_path),
         "vars": extract_vars_manifest(vars_path),
-        "esp": extract_esp_manifest(esp_path),
+        "esp": extract_esp_manifest(esp_path, db_certs_pem=db_certs_pem),
     }
 
 

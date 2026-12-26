@@ -130,3 +130,90 @@ def verify_replay_matches_guest(replayed: dict[str, str], guest_pcrs: dict[str, 
         if k in guest_pcrs and replayed.get(k) != guest_pcrs.get(k):
             mismatches.append(i)
     return mismatches
+
+
+def _normalize_pcr_hex(val: Any) -> str:
+    if isinstance(val, int):
+        return f"{val:064x}"
+    s = str(val).strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    return s.zfill(64)
+
+
+def verify_tpm_quote(
+    ak_pem: Path,
+    msg_path: Path,
+    sig_path: Path,
+    pcr_path: Path,
+    expected_nonce_hex: str,
+    expected_pcrs: dict[str, str],
+) -> dict[str, Any]:
+    """Cryptographically verify a guest TPM2 quote against the host-pinned AK pubkey & nonce."""
+    nonce = expected_nonce_hex.strip().lower()
+    if not nonce:
+        return {"ok": False, "detail": "missing expected attestation nonce", "quoted_pcrs": {}, "pcr_mismatches": []}
+    for label, path in (("ak_pem", ak_pem), ("quote.msg", msg_path), ("quote.sig", sig_path), ("quote.pcr", pcr_path)):
+        if not path.is_file() or path.stat().st_size == 0:
+            return {"ok": False, "detail": f"missing or empty {label} ({path.name})", "quoted_pcrs": {}, "pcr_mismatches": []}
+
+    proc = subprocess.run(
+        [
+            "tpm2_checkquote",
+            "-u",
+            str(ak_pem),
+            "-m",
+            str(msg_path),
+            "-s",
+            str(sig_path),
+            "-f",
+            str(pcr_path),
+            "-g",
+            "sha256",
+            "-q",
+            nonce,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr + proc.stdout).strip().splitlines()
+        return {
+            "ok": False,
+            "detail": err[0] if err else f"tpm2_checkquote exited rc={proc.returncode}",
+            "quoted_pcrs": {},
+            "pcr_mismatches": [],
+        }
+
+    doc = yaml.safe_load(proc.stdout) or {}
+    sha_bank = (doc.get("pcrs") or {}).get("sha256") or {}
+    quoted_pcrs = {str(int(k)): _normalize_pcr_hex(v) for k, v in sha_bank.items()}
+    mismatches: list[int] = []
+    missing: list[int] = []
+    for i in range(8):
+        k = str(i)
+        if k not in quoted_pcrs:
+            missing.append(i)
+        elif expected_pcrs.get(k, "").lower() != quoted_pcrs[k]:
+            mismatches.append(i)
+    if missing:
+        return {
+            "ok": False,
+            "detail": f"TPM quote missing SHA-256 PCR(s): {missing}",
+            "quoted_pcrs": quoted_pcrs,
+            "pcr_mismatches": mismatches,
+        }
+    if mismatches:
+        return {
+            "ok": False,
+            "detail": f"TPM quote PCR(s) diverge from event log replay: {mismatches}",
+            "quoted_pcrs": quoted_pcrs,
+            "pcr_mismatches": mismatches,
+        }
+    return {
+        "ok": True,
+        "detail": "TPM2 quote signature, nonce, and PCR[0..7] verified against pinned AK",
+        "quoted_pcrs": quoted_pcrs,
+        "pcr_mismatches": [],
+    }

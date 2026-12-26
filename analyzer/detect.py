@@ -44,6 +44,9 @@ REMEDIATION_MAP: dict[str, str] = {
     "debugcon_canary_marker": "Investigate firmware debug/serial log marker from unauthorized DXE execution.",
     "guest_volatile_canary_var": "Volatile runtime UEFI variable absent from offline NVRAM confirms early-boot DXE code execution; reflash firmware image and reboot.",
     "tpm_pcr_changed": "Use `tpm2_eventlog` causal event diff to pinpoint the exact boot stage (PCR[0]=FW, PCR[1]=config/boot vars, PCR[4]=boot apps, PCR[7]=Secure Boot policy) before resealing secrets.",
+    "tpm_eventlog_missing": "Fail-closed alert: TCG2 event log is absent or empty on a booted guest. Restore intact securityfs/boot capture and investigate tampering before trusting platform state.",
+    "tpm_pcr_telemetry_missing": "Fail-closed alert: One or more firmware PCR[0..7] values are missing or malformed in guest telemetry. Re-collect verified TPM measurements before trusting the host.",
+    "tpm_quote_verification_failed": "Cryptographic TPM 2.0 quote verification against the host-pinned AK and per-boot nonce failed. Treat guest PCR telemetry as untrusted and investigate replay or spoofing.",
     "tpm_replay_mismatch_guest_vs_eventlog": "Treat guest TPM telemetry as untrusted: guest PCR[0..7] values diverge from the TCG2 event log replay. Investigate kernel/agent tampering or truncated event logs.",
 }
 
@@ -58,6 +61,9 @@ def capture_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, Any]:
         "OVMF_VARS.fd",
         "esp.img",
         "eventlog.bin",
+        "quote.msg",
+        "quote.sig",
+        "quote.pcr",
         "guest_telemetry.json",
         "ovmf_debug.log",
         "guest_console.log",
@@ -66,6 +72,9 @@ def capture_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, Any]:
         src = active_dir / name
         if src.is_file():
             shutil.copy2(src, baseline_dir / name)
+    ak_src = WORK_DIR / "firmware" / "tpm_ak.pem"
+    if ak_src.is_file():
+        shutil.copy2(ak_src, baseline_dir / "tpm_ak.pem")
     if (active_dir / "tpmstate").is_dir():
         shutil.copytree(active_dir / "tpmstate", baseline_dir / "tpmstate")
 
@@ -105,6 +114,8 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
 
     eventlog_path = active_dir / "eventlog.bin"
     base_pcrs = base_hashes["pcr_sha256_replayed"]
+    missing_eventlog = False
+    missing_pcr_indices: list[int] = []
     if eventlog_path.is_file() and eventlog_path.stat().st_size > 0:
         cur_events = ta.parse_eventlog(eventlog_path)
         cur_pcrs = ta.replay_pcrs_sha256(cur_events)
@@ -114,7 +125,34 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
         cur_events = []
         cur_pcrs = {}
         replay_mismatches = []
-        tpm_diff = {"changed_pcrs": [], "changed_pcr_indices": [], "note": "No guest eventlog (boot blocked before OS handoff)."}
+        if boot_blocked:
+            tpm_diff = {"changed_pcrs": [], "changed_pcr_indices": [], "note": "No guest eventlog (boot blocked before OS handoff)."}
+        else:
+            missing_eventlog = True
+            tpm_diff = {"changed_pcrs": [], "changed_pcr_indices": [], "note": "CRITICAL: Event log missing on booted run (fail-closed)."}
+
+    if not boot_blocked:
+        guest_pcrs = cur_guest.get("pcr_sha256", {}) if isinstance(cur_guest.get("pcr_sha256"), dict) else {}
+        for i in range(8):
+            val = str(guest_pcrs.get(str(i), "")).strip().lower()
+            if len(val) != 64 or any(ch not in "0123456789abcdef" for ch in val):
+                missing_pcr_indices.append(i)
+
+    quote_ak_path = baseline_dir / "tpm_ak.pem"
+    quote_nonce = str(cur_meta.get("attestation_nonce") or "")
+    tpm_quote_verified: bool | None = None
+    tpm_quote_detail = ""
+    if not boot_blocked and quote_ak_path.is_file():
+        qres = ta.verify_tpm_quote(
+            quote_ak_path,
+            active_dir / "quote.msg",
+            active_dir / "quote.sig",
+            active_dir / "quote.pcr",
+            quote_nonce,
+            cur_pcrs,
+        )
+        tpm_quote_verified = bool(qres["ok"])
+        tpm_quote_detail = str(qres["detail"])
 
     code_diff = fm.diff_code_manifests(base_manifest["code"], cur_manifest["code"])
     vars_diff = fm.diff_vars_manifests(base_manifest["vars"], cur_manifest["vars"])
@@ -155,16 +193,29 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
             continue
         signers = finfo.get("signers") or []
         auth_h = str(finfo.get("authenticode_sha256") or "").lower()
-        signer_subjects = [s.get("subject", "") for s in signers]
-        trusted_by_db = any(str(s.get("sha256", "")).lower() in cur_db_fps for s in signers)
+        sb_valid = finfo.get("sb_valid")
+        if "verified_db_certs" in finfo:
+            verified_certs = [
+                c for c in (finfo.get("verified_db_certs") or [])
+                if str(c.get("sha256", "")).lower() in cur_db_fps
+            ]
+        elif sb_valid is True:
+            verified_certs = [s for s in signers if str(s.get("sha256", "")).lower() in cur_db_fps]
+        else:
+            verified_certs = []
+        verified_subjects = [str(c.get("subject", "")) for c in verified_certs]
         if auth_h and auth_h in cur_dbx_set:
             dbx_matched_esp.append(f"{path} ({auth_h[:16]}...)")
         if not signers:
             truly_unsigned.append({"path": path, "detail": finfo.get("sb_detail", "no PKCS#7 signature")})
-        elif not trusted_by_db:
-            truly_unsigned.append({"path": path, "detail": f"untrusted signer (not in db): {', '.join(signer_subjects)}"})
-        elif any("2011" in subj for subj in signer_subjects) and auth_h not in cur_dbx_set:
-            legacy_unrevoked.append(f"{path} (signed by {signer_subjects[0]}, sha256={auth_h[:16]}...)")
+        elif sb_valid is not True or not verified_certs:
+            detail = str(finfo.get("sb_detail") or "").strip()
+            if not detail or detail == "Signature verification OK":
+                subj_txt = ", ".join(str(s.get("subject", "")) for s in signers)
+                detail = f"untrusted signer (not verified against db): {subj_txt}"
+            truly_unsigned.append({"path": path, "detail": detail})
+        elif any("2011" in subj for subj in verified_subjects) and auth_h not in cur_dbx_set:
+            legacy_unrevoked.append(f"{path} (signed by {verified_subjects[0]}, sha256={auth_h[:16]}...)")
 
     alerts: list[dict[str, Any]] = []
 
@@ -334,6 +385,33 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
             }
         )
 
+    if missing_eventlog:
+        alerts.append(
+            {
+                "id": "tpm_eventlog_missing",
+                "source": "host_vs_guest",
+                "severity": "critical",
+                "detail": "TCG2 binary_bios_measurements event log missing or empty on non-blocked boot (fail-closed).",
+            }
+        )
+    if missing_pcr_indices:
+        alerts.append(
+            {
+                "id": "tpm_pcr_telemetry_missing",
+                "source": "host_vs_guest",
+                "severity": "critical",
+                "detail": f"Guest TPM2 SHA-256 PCR telemetry missing or invalid for PCR(s): {missing_pcr_indices} (fail-closed).",
+            }
+        )
+    if tpm_quote_verified is False:
+        alerts.append(
+            {
+                "id": "tpm_quote_verification_failed",
+                "source": "host_tpm2_checkquote",
+                "severity": "critical",
+                "detail": f"TPM2 quote verification failed: {tpm_quote_detail}",
+            }
+        )
     if tpm_diff["changed_pcrs"]:
         alerts.append(
             {
@@ -379,7 +457,11 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
             remediations.append({"alert_id": aid, "action": REMEDIATION_MAP[aid]})
             seen_rem.add(aid)
 
-    if boot_blocked and dbx_matched_esp:
+    if missing_eventlog or missing_pcr_indices:
+        lesson = "Missing TPM2 event log or PCR[0..7] telemetry fails closed — platform state cannot be trusted without complete measurements."
+    elif tpm_quote_verified is False:
+        lesson = "TPM2 cryptographic quote failed verification against the pinned AK and per-boot nonce — guest telemetry cannot be trusted."
+    elif boot_blocked and dbx_matched_esp:
         lesson = "UEFI `dbx` blocked the revoked legacy CA-2011 loader even though Legacy CA-2011 remains in `db`."
     elif boot_blocked:
         lesson = "Secure Boot blocked execution before Linux could start — offline host inspection (ESP + sbverify + debugcon) is how IR confirms the blocked attack."
@@ -422,6 +504,11 @@ def detect_against_baseline(active_dir: Path, baseline_dir: Path) -> dict[str, A
         "secure_boot_enable_offline": vars_diff["current_sb_enable"],
         "setup_mode_guest": cur_guest.get("efivars_decoded", {}).get("SetupMode"),
         "pcr_replay_mismatches": replay_mismatches,
+        "missing_eventlog": missing_eventlog,
+        "missing_pcr_indices": missing_pcr_indices,
+        "tpm_quote_verified": tpm_quote_verified,
+        "tpm_quote_nonce": quote_nonce if tpm_quote_verified is not None else "",
+        "tpm_quote_detail": tpm_quote_detail,
         "lesson": lesson,
     }
 
@@ -455,6 +542,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Boot blocked by Secure Boot:** `{hvg['boot_blocked_by_secure_boot']}`",
         f"- **Secure Boot:** offline `SecureBootEnable={hvg['secure_boot_enable_offline']}`, guest `SecureBoot={hvg['secure_boot_guest']}` (SetupMode=`{hvg['setup_mode_guest']}`)",
         f"- **PCR[0..7] replay mismatches (event log vs guest TPM):** `{hvg['pcr_replay_mismatches']}`",
+        f"- **TPM2 quote verified (AK + nonce):** `{hvg.get('tpm_quote_verified')}`" + (f" ({hvg['tpm_quote_detail']})" if hvg.get("tpm_quote_detail") else ""),
         f"- **Image hashes match baseline:** `{report['images_match_baseline']}`",
         "",
         "## Alerts",

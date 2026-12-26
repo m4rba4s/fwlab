@@ -9,7 +9,9 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -269,7 +271,10 @@ class DetectAndDrillTests(unittest.TestCase):
             (bdir / "hashes.json").write_text(json.dumps(base_h), encoding="utf-8")
             (adir / "run_meta.json").write_text(json.dumps(cur_meta), encoding="utf-8")
             (adir / "guest_telemetry.json").write_text(json.dumps(cur_guest or base_g), encoding="utf-8")
-            with mock.patch.object(fm, "build_offline_manifest", return_value=cur_manifest):
+            (adir / "eventlog.bin").write_bytes(b"\x00")
+            with mock.patch.object(fm, "build_offline_manifest", return_value=cur_manifest), \
+                 mock.patch.object(ta, "parse_eventlog", return_value=[]), \
+                 mock.patch.object(ta, "replay_pcrs_sha256", return_value={str(i): "0" * 64 for i in range(24)}):
                 return det.detect_against_baseline(adir, bdir)
 
     def test_untrusted_signer_triggers_esp_signature_invalid(self) -> None:
@@ -286,7 +291,7 @@ class DetectAndDrillTests(unittest.TestCase):
         rep = self._run_mock_detect(cur_m, {"scenario_id": "T1", "scenario_name": "Untrusted", "boot_blocked_by_secure_boot": False})
         ids = {a["id"] for a in rep["alerts"]}
         self.assertIn("esp_signature_invalid", ids)
-        self.assertIn("untrusted signer", next(a["detail"] for a in rep["alerts"] if a["id"] == "esp_signature_invalid"))
+        self.assertIn("Signature verification failed", next(a["detail"] for a in rep["alerts"] if a["id"] == "esp_signature_invalid"))
         md = det.render_markdown(rep)
         self.assertIn("SIGNATURE INVALID/UNTRUSTED", md)
 
@@ -374,6 +379,258 @@ class DetectAndDrillTests(unittest.TestCase):
             )
             hits = run_vm.extract_sb_denial_lines(log)
             self.assertEqual(len(hits), 2)
+
+
+class ClaudeAuditRegressionTests(unittest.TestCase):
+    """Negative security tests reproducing all 4 findings from Claude's audit."""
+
+    def _gen_cert_pair(self, out_dir: Path, name: str, cn: str) -> tuple[Path, Path, str, str]:
+        key = out_dir / f"{name}.key"
+        crt = out_dir / f"{name}.crt"
+        subprocess.run(
+            [
+                "openssl", "req", "-new", "-x509", "-newkey", "rsa:2048",
+                "-keyout", str(key), "-out", str(crt),
+                "-days", "365", "-nodes", "-sha256", "-subj", f"/CN={cn}/",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        der = subprocess.run(
+            ["openssl", "x509", "-in", str(crt), "-outform", "DER"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        fp = hashlib.sha256(der).hexdigest()
+        pem = crt.read_text(encoding="utf-8")
+        return key, crt, fp, pem
+
+    def test_attack_bitflip_and_addcert_spoof_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fwlab-sig-") as td:
+            d = Path(td)
+            db_key, db_crt, db_fp, db_pem = self._gen_cert_pair(d, "db", "FWLab Signature Database Key")
+            atk_key, atk_crt, _atk_fp, _atk_pem = self._gen_cert_pair(d, "atk", "External CA 2026")
+
+            raw_pe = d / "boot.unsigned.efi"
+            raw_pe.write_bytes(_make_minimal_pe32plus())
+
+            good_pe = d / "boot.good.efi"
+            subprocess.run(
+                ["sbsign", "--key", str(db_key), "--cert", str(db_crt), "--output", str(good_pe), str(raw_pe)],
+                check=True,
+                capture_output=True,
+            )
+            db_certs_pem = [{"sha256": db_fp, "subject": "CN=FWLab Signature Database Key", "pem": db_pem}]
+
+            # Baseline good binary must pass real sbverify
+            ok_res = fm.verify_efi_against_db_certs(good_pe, db_certs_pem)
+            self.assertTrue(ok_res["sb_valid"])
+            self.assertEqual(len(ok_res["verified_db_certs"]), 1)
+
+            # Attack A: 1-bit flip in .text of validly signed PE
+            flipped_pe = d / "boot.flipped.efi"
+            buf = bytearray(good_pe.read_bytes())
+            buf[0x200] ^= 0x01
+            flipped_pe.write_bytes(bytes(buf))
+            flip_res = fm.verify_efi_against_db_certs(flipped_pe, db_certs_pem)
+            self.assertFalse(flip_res["sb_valid"])
+            self.assertEqual(flip_res["verified_db_certs"], [])
+
+            # Attack B: signed with foreign key + --addcert db.crt embedded inside PKCS#7 bag
+            spoof_pe = d / "boot.spoof.efi"
+            subprocess.run(
+                [
+                    "sbsign", "--key", str(atk_key), "--cert", str(atk_crt),
+                    "--addcert", str(db_crt), "--output", str(spoof_pe), str(raw_pe),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            # Confirm attacker succeeded in embedding db.crt inside PKCS#7 cert bag
+            embedded = pe_auth.inspect_efi_file(spoof_pe)
+            self.assertTrue(any(s["sha256"] == db_fp for s in embedded["signers"]))
+            # Real sbverify MUST reject it!
+            spoof_res = fm.verify_efi_against_db_certs(spoof_pe, db_certs_pem)
+            self.assertFalse(spoof_res["sb_valid"])
+            self.assertEqual(spoof_res["verified_db_certs"], [])
+
+            # Both attacks MUST trigger esp_signature_invalid in detect_against_baseline
+            # AND INVALID_SIGNATURE (not ready) in audit_2023.assess_migration
+            for label, pe_path, res in (("bitflip", flipped_pe, flip_res), ("addcert", spoof_pe, spoof_res)):
+                info = pe_auth.inspect_efi_file(pe_path)
+                cur_m = {
+                    "images": {"OVMF_CODE.fd": "1" * 64, "OVMF_VARS.fd": "2" * 64, "esp.img": "9" * 64},
+                    "code": {"modules": {}, "containers": {}},
+                    "vars": {
+                        "variables": {},
+                        "sigdbs": {"PK": [], "KEK": [], "db": [{"subject": "CN=FWLab Signature Database Key", "sha256": db_fp}], "dbx": []},
+                        "dbx_sha256": [fm.EMPTY_SHA256],
+                        "dbx_real_sha256": [],
+                        "dbx_placeholder_count": 1,
+                        "secure_boot_enable": 1,
+                        "boot_info": {"BootOrder": ["0002"]},
+                    },
+                    "esp": {
+                        "files": {
+                            "/EFI/BOOT/BOOTX64.EFI": {
+                                "present": True,
+                                "sha256": fm.sha256_file(pe_path),
+                                "authenticode_sha256": info["authenticode_sha256"],
+                                "signers": info["signers"],
+                                "sb_valid": res["sb_valid"],
+                                "verified_db_certs": res["verified_db_certs"],
+                                "sb_detail": res["sb_detail"],
+                            }
+                        }
+                    },
+                }
+                base_m = json.loads(json.dumps(cur_m))
+                base_m["images"]["esp.img"] = "3" * 64
+                base_m["esp"]["files"]["/EFI/BOOT/BOOTX64.EFI"]["sb_valid"] = True
+                base_m["esp"]["files"]["/EFI/BOOT/BOOTX64.EFI"]["verified_db_certs"] = [{"subject": "CN=FWLab Signature Database Key", "sha256": db_fp}]
+                base_m["esp"]["files"]["/EFI/BOOT/BOOTX64.EFI"]["sha256"] = "5" * 64
+                guest = {"complete": True, "pcr_sha256": {str(i): "0" * 64 for i in range(8)}, "efivar_list": [], "efivars_decoded": {"SecureBoot": 1, "SetupMode": 0}}
+                hashes = {"pcr_sha256_replayed": {str(i): "0" * 64 for i in range(24)}}
+                bdir = d / f"base-{label}"
+                adir = d / f"act-{label}"
+                bdir.mkdir()
+                adir.mkdir()
+                (bdir / "manifest.json").write_text(json.dumps(base_m), encoding="utf-8")
+                (bdir / "eventlog.json").write_text("[]", encoding="utf-8")
+                (bdir / "guest_telemetry.json").write_text(json.dumps(guest), encoding="utf-8")
+                (bdir / "hashes.json").write_text(json.dumps(hashes), encoding="utf-8")
+                (adir / "run_meta.json").write_text(json.dumps({"scenario_id": label, "scenario_name": label, "boot_blocked_by_secure_boot": False}), encoding="utf-8")
+                (adir / "guest_telemetry.json").write_text(json.dumps(guest), encoding="utf-8")
+                (adir / "eventlog.bin").write_bytes(b"\x00")
+                with mock.patch.object(fm, "build_offline_manifest", return_value=cur_m), \
+                     mock.patch.object(ta, "parse_eventlog", return_value=[]), \
+                     mock.patch.object(ta, "replay_pcrs_sha256", return_value={str(i): "0" * 64 for i in range(24)}):
+                    rep = det.detect_against_baseline(adir, bdir)
+                ids = {a["id"] for a in rep["alerts"]}
+                self.assertIn("esp_signature_invalid", ids, f"{label} missed esp_signature_invalid!")
+                self.assertNotIn("passed Secure Boot cleanly", rep["host_vs_guest"]["lesson"])
+
+                aud = audit_2023.assess_migration(cur_m["vars"], cur_m["esp"], expected_modern_fps={db_fp})
+                self.assertEqual(aud["binaries"][0]["current_state"], "INVALID_SIGNATURE", label)
+                self.assertFalse(aud["summary"]["ready_for_2023_only"], label)
+
+    def test_missing_eventlog_and_missing_pcrs_fail_closed(self) -> None:
+        base_m, base_ev, base_g, base_h = DetectAndDrillTests()._base_fixture()
+        with tempfile.TemporaryDirectory(prefix="fwlab-failclosed-") as td:
+            bdir = Path(td) / "base"
+            adir = Path(td) / "act"
+            bdir.mkdir()
+            adir.mkdir()
+            (bdir / "manifest.json").write_text(json.dumps(base_m), encoding="utf-8")
+            (bdir / "eventlog.json").write_text(json.dumps(base_ev), encoding="utf-8")
+            (bdir / "guest_telemetry.json").write_text(json.dumps(base_g), encoding="utf-8")
+            (bdir / "hashes.json").write_text(json.dumps(base_h), encoding="utf-8")
+            (adir / "run_meta.json").write_text(json.dumps({"scenario_id": "T2", "scenario_name": "Missing", "boot_blocked_by_secure_boot": False}), encoding="utf-8")
+            # Missing eventlog.bin + partial PCRs (only PCR 0)
+            bad_guest = {"complete": True, "pcr_sha256": {"0": "0" * 64}, "efivar_list": [], "efivars_decoded": {"SecureBoot": 1, "SetupMode": 0}}
+            (adir / "guest_telemetry.json").write_text(json.dumps(bad_guest), encoding="utf-8")
+            with mock.patch.object(fm, "build_offline_manifest", return_value=base_m):
+                rep = det.detect_against_baseline(adir, bdir)
+            alerts_by_id = {a["id"]: a for a in rep["alerts"]}
+            self.assertIn("tpm_eventlog_missing", alerts_by_id)
+            self.assertEqual(alerts_by_id["tpm_eventlog_missing"]["severity"], "critical")
+            self.assertIn("tpm_pcr_telemetry_missing", alerts_by_id)
+            self.assertEqual(alerts_by_id["tpm_pcr_telemetry_missing"]["severity"], "critical")
+            self.assertNotIn("agree with baseline", rep["host_vs_guest"]["lesson"])
+
+    def test_blind_drill_anti_grep_and_word_boundary_scoring(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fwlab-antigrep-") as td:
+            art = Path(td)
+            (art / "nvram_vars.json").write_text(
+                json.dumps({"db": [{"subject": "CN=FWLab Rogue Attacker DB Key"}], "boot_info": {"Boot0099": "FWLab Red Boot Entry", "Driver0001": "FWLab Canary Driver"}}),
+                encoding="utf-8",
+            )
+            (art / "guest_telemetry.json").write_text(
+                json.dumps({"efivar_list": ["FWLabCanary-1234"], "efivars_decoded": {"FWLabCanary": "FWLAB_S1_CANARY_V1"}}),
+                encoding="utf-8",
+            )
+            (art / "ovmf_debug.log").write_text("[FWLAB-CANARY-DXE] marker=FWLAB_S1_CANARY_ACTIVE CanaryDxe\n", encoding="utf-8")
+            import random
+            drill.sanitize_exercise_artifacts(art, random.Random(123))
+            bad_re = re.compile(r"rogue|attacker|canary|red boot entry", re.IGNORECASE)
+            for p in art.iterdir():
+                text = p.read_text(encoding="utf-8")
+                self.assertIsNone(bad_re.search(text), f"Leak remained in {p.name}: {text}")
+
+            # Word-boundary fix keyword scoring ("scan"/"because" must NOT match "ca")
+            truth_path = art / ".ground_truth.json"
+            truth_path.write_text(
+                json.dumps({
+                    "scenario_id": "S4",
+                    "compromised": True,
+                    "expected_pcrs": [7],
+                    "fix_hint": "Remove unauthorized CA from db.",
+                    "difficulty": "hard",
+                    "started_at": 0.0,
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(drill, "TRUTH_FILE", truth_path):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    r_false_hit = drill.submit_verdict("yes", "S4", "7", "scan because everything looks fine")
+                self.assertEqual(r_false_hit["breakdown"]["remediation"], "0/10")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    r_real_hit = drill.submit_verdict("yes", "S4", "7", "remove unauthorized ca from db")
+                self.assertEqual(r_real_hit["breakdown"]["remediation"], "10/10")
+
+    def test_audit_2023_rejects_neutral_unknown_db_cert(self) -> None:
+        modern_fp = "aa" * 32
+        neutral_unknown_fp = "ee" * 32
+        vars_m = {
+            "secure_boot_enable": 1,
+            "sigdbs": {
+                "KEK": [{"subject": "CN=FWLab KEK", "sha256": "dd" * 32}],
+                "db": [
+                    {"subject": "CN=FWLab Signature Database Key", "sha256": modern_fp},
+                    {"subject": "CN=OEM Partner EFI CA 2026", "sha256": neutral_unknown_fp},
+                ],
+            },
+            "dbx_sha256": [fm.EMPTY_SHA256],
+        }
+        esp_unknown = {
+            "files": {
+                "/EFI/BOOT/BOOTX64.EFI": {
+                    "present": True,
+                    "authenticode_sha256": "77" * 32,
+                    "signers": [{"subject": "CN=OEM Partner EFI CA 2026", "sha256": neutral_unknown_fp}],
+                    "sb_valid": True,
+                    "verified_db_certs": [{"subject": "CN=OEM Partner EFI CA 2026", "sha256": neutral_unknown_fp}],
+                }
+            }
+        }
+        rep = audit_2023.assess_migration(vars_m, esp_unknown, expected_modern_fps={modern_fp})
+        self.assertEqual(rep["binaries"][0]["current_state"], "UNEXPECTED_DB_CERT")
+        self.assertEqual(rep["binaries"][0]["post_2023_state"], "REVIEW_REQUIRED")
+        self.assertFalse(rep["summary"]["ready_for_2023_only"])
+
+    def test_missing_tpm_quote_triggers_critical_alert(self) -> None:
+        base_m, base_ev, base_g, base_h = DetectAndDrillTests()._base_fixture()
+        with tempfile.TemporaryDirectory(prefix="fwlab-quote-") as td:
+            bdir = Path(td) / "base"
+            adir = Path(td) / "act"
+            bdir.mkdir()
+            adir.mkdir()
+            (bdir / "manifest.json").write_text(json.dumps(base_m), encoding="utf-8")
+            (bdir / "eventlog.json").write_text(json.dumps(base_ev), encoding="utf-8")
+            (bdir / "guest_telemetry.json").write_text(json.dumps(base_g), encoding="utf-8")
+            (bdir / "hashes.json").write_text(json.dumps(base_h), encoding="utf-8")
+            (bdir / "tpm_ak.pem").write_text("-----BEGIN PUBLIC KEY-----\nDUMMY\n-----END PUBLIC KEY-----\n", encoding="utf-8")
+            (adir / "run_meta.json").write_text(json.dumps({"scenario_id": "T4", "scenario_name": "NoQuote", "boot_blocked_by_secure_boot": False, "attestation_nonce": "00" * 16}), encoding="utf-8")
+            (adir / "guest_telemetry.json").write_text(json.dumps(base_g), encoding="utf-8")
+            (adir / "eventlog.bin").write_bytes(b"\x00")
+            with mock.patch.object(fm, "build_offline_manifest", return_value=base_m), \
+                 mock.patch.object(ta, "parse_eventlog", return_value=[]), \
+                 mock.patch.object(ta, "replay_pcrs_sha256", return_value={str(i): "0" * 64 for i in range(24)}):
+                rep = det.detect_against_baseline(adir, bdir)
+            alerts_by_id = {a["id"]: a for a in rep["alerts"]}
+            self.assertIn("tpm_quote_verification_failed", alerts_by_id)
+            self.assertEqual(alerts_by_id["tpm_quote_verification_failed"]["severity"], "critical")
+            self.assertFalse(rep["host_vs_guest"]["tpm_quote_verified"])
 
 
 if __name__ == "__main__":

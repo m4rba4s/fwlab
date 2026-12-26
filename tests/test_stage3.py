@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -85,6 +86,12 @@ def main() -> int:
         if rep["host_vs_guest"]["pcr_replay_mismatches"]:
             print(f"[fwlab-test] FAIL {label}: PCR replay mismatch", file=sys.stderr)
             return 1
+        if label not in {"S3", "S5b"} and rep["host_vs_guest"].get("tpm_quote_verified") is not True:
+            print(
+                f"[fwlab-test] FAIL {label}: TPM2 quote verification failed: {rep['host_vs_guest'].get('tpm_quote_detail')}",
+                file=sys.stderr,
+            )
+            return 1
         if label == "S4":
             changed_names = [v["current"]["name"] for v in rep["vars_diff"]["changed"]]
             if "MTC" in changed_names:
@@ -118,13 +125,20 @@ def main() -> int:
     drill.start_exercise("hard", seed=42, forced_scenario="S4")
     s_meta = json.loads((WORK_DIR / "exercise" / "artifacts" / "run_meta.json").read_text(encoding="utf-8"))
     assert "scenario_id" not in s_meta and "expected_alerts" not in s_meta, "Ground truth leaked in artifacts!"
-    res_ok = drill.submit_verdict("yes", "S4", "7", "Remove rogue CA from db and verify PCR[7].")
+    bad_grep = re.compile(r"rogue|attacker|canary|red boot entry", re.IGNORECASE)
+    for art_file in (WORK_DIR / "exercise" / "artifacts").iterdir():
+        if art_file.is_file() and art_file.suffix in {".json", ".log"}:
+            m = bad_grep.search(art_file.read_text(encoding="utf-8", errors="replace"))
+            assert m is None, f"Blind drill grep leak '{m.group(0)}' in {art_file.name}!"
+    res_ok = drill.submit_verdict("yes", "S4", "7", "Remove unauthorized CA from db and verify PCR[7].")
     res_junk = drill.submit_verdict("yes", "S4", "7", "x")
+    res_false = drill.submit_verdict("yes", "S4", "7", "scan because it looks weird")
     res_bad = drill.submit_verdict("no", "S0", "", "")
     assert res_ok["score"] == 100 and res_ok["outcome"] == "TRUE_POSITIVE"
     assert res_junk["score"] == 90 and res_junk["breakdown"]["remediation"] == "0/10"
+    assert res_false["score"] == 90 and res_false["breakdown"]["remediation"] == "0/10"
     assert res_bad["score"] == 0 and res_bad["outcome"] == "FALSE_NEGATIVE"
-    print("[fwlab-test] Blind exercise mode verified OK (no leak, 100/100 TP, junk fix 0/10, 0/100 FN).")
+    print("[fwlab-test] Blind exercise mode verified OK (no leak, 0 grep hits, 100/100 TP, junk/scan fix 0/10, 0/100 FN).")
 
     # 4. Reset SHA-256 + 10 clean S0 runs
     restored = run_vm.reset_active_to_baseline()
@@ -137,7 +151,7 @@ def main() -> int:
         rep = det.detect_against_baseline(ACTIVE_DIR, BASELINE_DIR)
         msg = "PASS (0 alerts)" if rep["alert_count"] == 0 else f"FP ({rep['alert_count']}: {[a['id'] for a in rep['alerts']]})"
         print(f"[fwlab-test] Clean S0 {i:2d}/10 ({meta['elapsed_sec']}s): {msg}")
-        if rep["alert_count"] != 0:
+        if rep["alert_count"] != 0 or rep["host_vs_guest"].get("tpm_quote_verified") is not True:
             fp += 1
     if fp:
         print(f"[fwlab-test] FAIL: {fp}/10 clean S0 runs had false positives!", file=sys.stderr)

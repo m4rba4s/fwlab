@@ -20,7 +20,34 @@ from analyzer import flash_manifest as fm  # noqa: E402
 WORK_DIR = REPO_DIR / "work"
 
 
-def assess_migration(vars_m: dict[str, Any], esp_m: dict[str, Any], *, vars_path: str = "", esp_path: str = "") -> dict[str, Any]:
+def _load_default_modern_fps() -> set[str] | None:
+    base_manifest = WORK_DIR / "baseline" / "manifest.json"
+    if base_manifest.is_file():
+        doc = json.loads(base_manifest.read_text(encoding="utf-8"))
+        db_certs = doc.get("vars", {}).get("sigdbs", {}).get("db", [])
+        fps = {
+            str(c.get("sha256", "")).lower()
+            for c in db_certs
+            if c.get("sha256") and "2011" not in str(c.get("subject", ""))
+        }
+        if fps:
+            return fps
+    lab_db = WORK_DIR / "keys" / "db.crt"
+    if lab_db.is_file():
+        info = fm._pem_cert_info(lab_db.read_text(encoding="utf-8"))
+        if info.get("sha256"):
+            return {info["sha256"].lower()}
+    return None
+
+
+def assess_migration(
+    vars_m: dict[str, Any],
+    esp_m: dict[str, Any],
+    *,
+    vars_path: str = "",
+    esp_path: str = "",
+    expected_modern_fps: set[str] | None = None,
+) -> dict[str, Any]:
     """Pure assessment logic (unit-testable without invoking external binaries)."""
     db_certs = vars_m.get("sigdbs", {}).get("db", [])
     kek_certs = vars_m.get("sigdbs", {}).get("KEK", [])
@@ -38,9 +65,19 @@ def assess_migration(vars_m: dict[str, Any], esp_m: dict[str, Any], *, vars_path
     )
     db_subjects = [c.get("subject", "") for c in db_certs]
     db_fps = {str(c.get("sha256", "")).lower() for c in db_certs if c.get("sha256")}
+    modern_fps = {fp.lower() for fp in expected_modern_fps} if expected_modern_fps is not None else None
 
-    has_legacy_2011_db = any("2011" in s for s in db_subjects)
-    has_modern_2023_db = any(("2011" not in s and "Rogue" not in s) for s in db_subjects)
+    def _is_legacy(cert: dict[str, Any]) -> bool:
+        return "2011" in str(cert.get("subject", ""))
+
+    def _is_modern(cert: dict[str, Any]) -> bool:
+        fp = str(cert.get("sha256", "")).lower()
+        if modern_fps is not None:
+            return fp in modern_fps
+        return not _is_legacy(cert)
+
+    has_legacy_2011_db = any(_is_legacy(c) for c in db_certs)
+    has_modern_2023_db = any(_is_modern(c) for c in db_certs)
 
     binaries: list[dict[str, Any]] = []
     will_break = 0
@@ -51,15 +88,21 @@ def assess_migration(vars_m: dict[str, Any], esp_m: dict[str, Any], *, vars_path
         auth_h = str(info.get("authenticode_sha256") or "").lower()
         signer_objs = info.get("signers") or []
         signers = [s.get("subject", "") for s in signer_objs]
-        trusted_signers = [
-            s for s in signer_objs if str(s.get("sha256", "")).lower() in db_fps
-        ]
+        sb_valid = info.get("sb_valid")
+        if "verified_db_certs" in info:
+            trusted_signers = [
+                c for c in (info.get("verified_db_certs") or [])
+                if str(c.get("sha256", "")).lower() in db_fps
+            ]
+        elif sb_valid is not False:
+            trusted_signers = [
+                s for s in signer_objs if str(s.get("sha256", "")).lower() in db_fps
+            ]
+        else:
+            trusted_signers = []
         in_dbx = bool(auth_h and auth_h in dbx_real_hashes)
-        signed_legacy_trusted = any("2011" in s.get("subject", "") for s in trusted_signers)
-        signed_modern_trusted = any(
-            ("2011" not in s.get("subject", "") and "Rogue" not in s.get("subject", ""))
-            for s in trusted_signers
-        )
+        signed_legacy_trusted = any(_is_legacy(s) for s in trusted_signers)
+        signed_modern_trusted = any(_is_modern(s) for s in trusted_signers)
 
         if in_dbx:
             current_state = "BLOCKED_BY_DBX"
@@ -68,6 +111,10 @@ def assess_migration(vars_m: dict[str, Any], esp_m: dict[str, Any], *, vars_path
         elif not signer_objs:
             current_state = "UNSIGNED"
             post_2023 = "WILL_BREAK_UNSIGNED"
+            will_break += 1
+        elif sb_valid is False:
+            current_state = "INVALID_SIGNATURE"
+            post_2023 = "WILL_BREAK_INVALID_SIGNATURE"
             will_break += 1
         elif not trusted_signers:
             current_state = "UNTRUSTED_SIGNER"
@@ -81,8 +128,9 @@ def assess_migration(vars_m: dict[str, Any], esp_m: dict[str, Any], *, vars_path
             post_2023 = "WILL_BREAK_AFTER_2011_REMOVAL"
             will_break += 1
         else:
-            current_state = "ALLOWED_BY_OTHER_DB_CERT"
+            current_state = "UNEXPECTED_DB_CERT"
             post_2023 = "REVIEW_REQUIRED"
+            will_break += 1
 
         binaries.append(
             {
@@ -119,10 +167,23 @@ def assess_migration(vars_m: dict[str, Any], esp_m: dict[str, Any], *, vars_path
     }
 
 
-def audit_migration(vars_path: Path, esp_path: Path) -> dict[str, Any]:
+def audit_migration(
+    vars_path: Path,
+    esp_path: Path,
+    *,
+    expected_modern_fps: set[str] | None = None,
+) -> dict[str, Any]:
     vars_m = fm.extract_vars_manifest(vars_path)
-    esp_m = fm.extract_esp_manifest(esp_path)
-    return assess_migration(vars_m, esp_m, vars_path=str(vars_path), esp_path=str(esp_path))
+    db_certs_pem = fm.extract_db_certs_pem(vars_path)
+    esp_m = fm.extract_esp_manifest(esp_path, db_certs_pem=db_certs_pem)
+    eff_modern = expected_modern_fps if expected_modern_fps is not None else _load_default_modern_fps()
+    return assess_migration(
+        vars_m,
+        esp_m,
+        vars_path=str(vars_path),
+        esp_path=str(esp_path),
+        expected_modern_fps=eff_modern,
+    )
 
 
 def render_report(rep: dict[str, Any]) -> str:

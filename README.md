@@ -15,10 +15,10 @@ Every scenario runs a full purple-team loop: **controlled firmware/NVRAM/ESP mut
 | TPM 2.0 | `swtpm` socket emulator (`tpm-crb` default; overridable via `FWLAB_TPM_DEVICE`) | Real SHA-256 PCR banks & TCG2 event log |
 | Trust Store | Self-signed lab `PK`, `KEK`, `db`, `rogue_db`, `legacy_db_2011` (`openssl` + `virt-fw-vars`) | Isolated lab Secure Boot policy (`work/keys/`, `chmod 600`) |
 | Guest OS | Minimal busybox initramfs + host kernel (`FWLAB_KERNEL` or auto-detected `/boot/vmlinuz-*`) | Emits TPM PCRs, `binary_bios_measurements`, and `efivarfs` over COM2 |
-| Offline Analyzer | `UEFIExtract A78`, `virt-fw-vars`, `mtools`, `sbverify`, pure-Python `analyzer/pe_auth.py` | Reads flash, NVRAM, ESL/X.509/`dbx`, and ESP offline while VM is powered off |
-| Event-Log Engine | `tpm2_eventlog` + `analyzer/tpm_audit.py` | Replays `PCR[0..7]` SHA-256 extensions and pinpoints causal TCG2 events |
-| Migration Auditor | `analyzer/audit_2023.py` | Dry-run CA-2011 → CA-2023 & `dbx` readiness assessment |
-| Blind Exercise | `exercise/drill.py` (`DIFF=easy\|hard`) | Hides ground truth and scores detection, localization, PCR attribution, and remediation |
+| Offline Analyzer | `UEFIExtract A78`, `virt-fw-vars`, `mtools`, `sbverify` (per `db` cert), pure-Python `analyzer/pe_auth.py` | Reads flash, NVRAM, ESL/X.509/`dbx`, and ESP offline while VM is powered off; enforces real `sbverify` against every enrolled `db` cert |
+| Event-Log & Attestation | `tpm2_eventlog`, `tpm2_quote` (guest), `tpm2_checkquote` (host), `analyzer/tpm_audit.py` | Replays `PCR[0..7]` SHA-256 extensions, verifies cryptographic ECDSA TPM2 quote against host-pinned persistent ECC AK (`0x81010002`) & per-boot random nonce, and fails closed on missing telemetry |
+| Migration Auditor | `analyzer/audit_2023.py` | Dry-run CA-2011 → CA-2023 & `dbx` readiness assessment (real `sbverify` + explicit baseline modern CA fingerprint set) |
+| Blind Exercise | `exercise/drill.py` (`DIFF=easy\|hard`) | Hides ground truth, neutralizes telltale cert/var/module names against `grep`, and scores with word-boundary matching |
 
 Pinned upstream commits and host toolchain versions are recorded in [`versions.lock`](versions.lock).
 
@@ -35,7 +35,7 @@ Measured on Linux `7.3.11-300.fc45.x86_64`, QEMU `11.1.4`, `swtpm` `0.10.2`, `ed
 | `S2` | `Boot0099` prepended to `BootOrder` + `Driver0001` / `DriverOrder` | Boots (~4.7–4.8s) | `PCR[1]` | Offline `virt-fw-vars` diff (`+3 -0 ~1`), `PCR[1]` events `9 → 10` (Events `#14–#18`, `#21`) |
 | `S3` | Unsigned `BOOTX64.EFI` on ESP | Blocked (22s timeout) | — (pre-OS) | `esp_signature_invalid` + OVMF Secure Boot denial in `ovmf_debug.log` |
 | `S3b` | Signed alternate `BOOTX64.EFI` (trusted `db` key) | Boots (~5.0–5.1s) | `PCR[4]` | ESP diff + Event `#27` (`EV_EFI_BOOT_SERVICES_APPLICATION`, `75cc4e3e2d206772...`) |
-| `S4` | Rogue X.509 cert (`CN=FWLab Rogue Attacker DB Key`) added to `db` | Boots (~4.7–5.4s) | `PCR[7]` | ESL/X.509 CN + SHA-256 diff (`MTC` ignored), Event `#7` (`EV_EFI_VARIABLE_DRIVER_CONFIG`) |
+| `S4` | Unauthorized X.509 cert (`CN=Third-Party EFI Signing CA 2026`) added to `db` | Boots (~4.7–5.4s) | `PCR[7]` | ESL/X.509 CN + SHA-256 diff (`MTC` ignored), Event `#7` (`EV_EFI_VARIABLE_DRIVER_CONFIG`) |
 | `S4b` | `SecureBootEnable=0` | Boots (~4.5–4.6s) | `PCR[7]` | Offline `SecureBootEnable=0` & guest `SecureBoot=0`, `PCR[7]` events `7 → 6` (Event `#4`) |
 | `S5` | Legacy CA-2011 cert in `db` + CA-2011-signed loader (no `dbx` hash) | Boots (~4.7–4.9s) | `PCR[4, 7]` | `legacy_signed_loader_unrevoked`; `PCR[4]` Event `#27` + `PCR[7]` events `7 → 8` (Events `#7`, `#26`, `#28`) |
 | `S5b` | Same legacy loader after its Authenticode SHA-256 (`75cc4e3e...`) is added to `dbx` | Blocked (22s timeout) | — (pre-OS) | `DxeImageVerificationLib` rejects image via `DBX` even with CA-2011 still in `db` |
@@ -121,20 +121,32 @@ make run S=5b       # Run 0 | 1 | 2 | 3 | 3b | 4 | 4b | 5 | 5b | 5c
 make detect         # Write work/active/report.{json,md}
 make audit-2023     # Dry-run CA-2011 -> CA-2023 & dbx readiness audit
 make reset          # Restore work/active/ images & TPM state to exact baseline SHA-256
-make test-unit      # Fast offline unit & negative tests (13 tests, no QEMU required)
-make test           # Full suite: unit tests + Authenticode bit-for-bit + S1..S5c + audit-2023 + drill + reset + 10x S0
+make test-unit      # Fast offline unit & negative security tests (18 tests, no QEMU required)
+make test           # Full suite: unit tests + Authenticode bit-for-bit + S1..S5c (real TPM2 quote) + audit-2023 + anti-grep drill + reset + 10x S0
 ```
+
+### Companion Interactive Web Lab
+A static browser-based forensics showcase built from these real `S0`–`S5c` captures (with WebCrypto `PCR[0..7]` replay and CA-2023 simulator) lives at **`https://low-level-labs.org/labs/fwlab/`** (maintained in the [`m4rba4s/scope-scan`](https://github.com/m4rba4s/scope-scan) repository).
 
 ### Blind Purple-Team Exercise
 ```bash
 make exercise DIFF=hard   # or DIFF=easy (includes images + baseline manifests)
-# Inspect work/exercise/artifacts/ (ground truth is hidden), then submit:
+# Inspect work/exercise/artifacts/ (ground truth hidden; telltale names neutralized)
 python3 exercise/drill.py submit \
   --compromised yes \
   --scenario S4 \
   --pcrs 7 \
-  --fix "Remove rogue attacker CA from UEFI db and verify PCR[7]."
+  --fix "Remove unauthorized CA certificate from UEFI db and verify PCR[7]."
 ```
+
+---
+
+## Security & Verification Guarantees
+
+- **Real per-cert `sbverify` enforcement:** `flash_manifest.py` extracts every enrolled X.509 certificate from `OVMF_VARS.fd` (`db`) and executes `sbverify --cert` against each one. `detect.py` and `audit_2023.py` trust an EFI binary **only** when `sbverify` succeeds (`sb_valid=True`), blocking both 1-bit tampering and `--addcert db.crt` PKCS#7 certificate-bag spoofing.
+- **Fail-closed telemetry checks:** missing/empty `eventlog.bin` (`tpm_eventlog_missing`), missing/malformed guest `PCR[0..7]` (`tpm_pcr_telemetry_missing`), or missing/invalid cryptographic TPM quotes (`tpm_quote_verification_failed`) raise **CRITICAL** alerts on non-blocked boots instead of reporting clean state.
+- **Cryptographic TPM 2.0 attestation:** the host provisions a persistent ECC Attestation Key (`0x81010002`) in `tpmstate.template` and exports `tpm_ak.pem`. On every boot the guest requests a fresh 128-bit random nonce over COM2, executes `tpm2_quote` inside the guest over `PCR[0..7]`, and the host verifies the signature, nonce, and PCR values via `tpm2_checkquote`.
+- **Anti-grep blind drills & word-boundary scoring:** `keys/gen_keys.sh` uses a neutral CN (`Third-Party EFI Signing CA 2026`), `exercise/drill.py` randomizes telltale strings in exported artifacts (`nvram_vars.json`, `guest_telemetry.json`, `ovmf_debug.log`), and remediation keywords match on strict word boundaries (`\b...\b`, so `"scan"` / `"because"` never match `"ca"`). `audit_2023.py` never classifies certs by `"Rogue"` substrings — it checks explicit expected modern CA SHA-256 fingerprints.
 
 ---
 

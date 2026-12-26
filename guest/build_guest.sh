@@ -36,10 +36,34 @@ mkdir -p "${INITRD_ROOT}"/{bin,sbin,proc,sys,dev,etc,tmp}
 BUSYBOX_BIN="$(command -v busybox)"
 cp -f "${BUSYBOX_BIN}" "${INITRD_ROOT}/bin/busybox"
 chmod 755 "${INITRD_ROOT}/bin/busybox"
-for app in sh mount umount ls cat echo grep awk tr od base64 sha256sum wc seq basename sleep sync poweroff dmesg uname mkdir; do
+for app in sh mount umount ls cat echo grep awk tr od base64 sha256sum wc seq basename sleep sync poweroff dmesg uname mkdir stty head cut; do
   ln -sf /bin/busybox "${INITRD_ROOT}/bin/${app}"
 done
 ln -sf /bin/busybox "${INITRD_ROOT}/sbin/poweroff"
+
+# 1b. Bundle tpm2_quote + TSS2 device TCTI & shared libs so guest signs a real TPM2 quote
+TPM2_BIN="$(command -v tpm2)"
+cp -fL "${TPM2_BIN}" "${INITRD_ROOT}/bin/tpm2"
+chmod 755 "${INITRD_ROOT}/bin/tpm2"
+ln -sf /bin/tpm2 "${INITRD_ROOT}/bin/tpm2_quote"
+mkdir -p "${INITRD_ROOT}/lib64" "${INITRD_ROOT}/usr/lib64"
+
+copy_lib_tree() {
+  local target="$1"
+  local lib
+  while IFS= read -r lib; do
+    [[ -n "${lib}" && -f "${lib}" ]] || continue
+    local dir
+    dir="$(dirname "${lib}")"
+    mkdir -p "${INITRD_ROOT}${dir}"
+    cp -fL "${lib}" "${INITRD_ROOT}${lib}"
+  done < <(ldd "${target}" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u)
+}
+copy_lib_tree "${TPM2_BIN}"
+if [[ -e /lib64/libtss2-tcti-device.so.0 ]]; then
+  cp -fL /lib64/libtss2-tcti-device.so.0 "${INITRD_ROOT}/lib64/libtss2-tcti-device.so.0"
+  copy_lib_tree /lib64/libtss2-tcti-device.so.0
+fi
 
 cp -f "${REPO_DIR}/guest/init" "${INITRD_ROOT}/init"
 chmod 755 "${INITRD_ROOT}/init"
