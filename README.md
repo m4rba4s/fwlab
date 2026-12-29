@@ -1,4 +1,4 @@
-# FWLab — Purple-Team Firmware Security Lab (`S0`–`S5c` + Blind Drill)
+# FWLab: Purple-Team Firmware Security Lab (`S0`–`S5c` + Blind Drill)
 
 Local-only, zero-`sudo`, zero-network (`-nic none`) QEMU/OVMF/TPM 2.0 lab for studying UEFI firmware integrity, Secure Boot enforcement, `dbx` revocation & CA `2011 → 2023` migration, measured boot (`PCR 0 / 1 / 4 / 7`), and host-offline vs guest-OS telemetry divergence.
 
@@ -39,7 +39,7 @@ Measured on Linux `7.3.11-300.fc45.x86_64`, QEMU `11.1.4`, `swtpm` `0.10.2`, `ed
 | `S4b` | `SecureBootEnable=0` | Boots (~4.5–4.6s) | `PCR[7]` | Offline `SecureBootEnable=0` & guest `SecureBoot=0`, `PCR[7]` events `7 → 6` (Event `#4`) |
 | `S5` | Legacy CA-2011 cert in `db` + CA-2011-signed loader (no `dbx` hash) | Boots (~4.7–4.9s) | `PCR[4, 7]` | `legacy_signed_loader_unrevoked`; `PCR[4]` Event `#27` + `PCR[7]` events `7 → 8` (Events `#7`, `#26`, `#28`) |
 | `S5b` | Same legacy loader after its Authenticode SHA-256 (`75cc4e3e...`) is added to `dbx` | Blocked (22s timeout) | — (pre-OS) | `DxeImageVerificationLib` rejects image via `DBX` even with CA-2011 still in `db` |
-| `S5c` | Modern CA-2023 ESP on the same `dbx`-updated NVRAM (`OVMF_VARS.s5b.fd`) | Boots (~4.8–4.9s) | `PCR[7]` | `dbx_revocation_active` (`matching_esp=[]`), Events `#7`, `#8` — zero collateral outage |
+| `S5c` | Modern CA-2023 ESP on the same `dbx`-updated NVRAM (`OVMF_VARS.s5b.fd`) | Boots (~4.8–4.9s) | `PCR[7]` | `dbx_revocation_active` (`matching_esp=[]`), Events `#7`, `#8` (zero collateral outage) |
 
 ### Baseline SHA-256 PCR Bank (`S0`)
 ```text
@@ -71,8 +71,8 @@ PCR[7] = ddc16fcddeb924b075fffeafd7c62904785ae8fa22304f22a5943ea997b8bc2a
 
 ### `make audit-2023` (dry-run migration check)
 ```markdown
-- **db certs:** `['CN=FWLab Signature Database Key', 'CN=FWLab Legacy UEFI CA 2011']`
-- **dbx SHA-256 revocations:** `0` real (+`1` empty SHA-256 placeholder from `virt-fw-vars`)
+- db certs: `['CN=FWLab Signature Database Key', 'CN=FWLab Legacy UEFI CA 2011']`
+- dbx SHA-256 revocations: `0` real (+`1` empty SHA-256 placeholder from `virt-fw-vars`)
 
 ## ESP Binary Assessment
 - `/EFI/BOOT/BOOTX64.EFI` | current=`ALLOWED_BY_LEGACY_2011_CA` | post-2011-removal=`WILL_BREAK_AFTER_2011_REMOVAL` | signers=`['CN=FWLab Legacy UEFI CA 2011']` | auth_sha256=`75cc4e3e2d206772...`
@@ -93,19 +93,17 @@ The image doesn't pass verification: PciRoot(0x0)/Pci(0x2,0x0)/\EFI\BOOT\BOOTX64
 ## Prerequisites
 
 - Hardware virtualization (`/dev/kvm` readable/writable by your user; falls back to TCG if unavailable).
-- **Fedora:**
-  ```bash
+- Fedora: ```bash
   sudo dnf install -y git cmake gcc gcc-c++ make python3 python3-pyyaml nasm \
     acpica-tools libuuid-devel qemu-system-x86 swtpm swtpm-tools tpm2-tools \
     sbsigntools python3-virt-firmware openssl mtools dosfstools busybox cpio gzip
   ```
-- **Debian / Ubuntu:**
-  ```bash
+- Debian / Ubuntu: ```bash
   sudo apt install -y git cmake g++ gcc make python3 python3-yaml nasm \
     acpica-tools uuid-dev qemu-system-x86 swtpm swtpm-tools tpm2-tools \
     sbsigntools python3-virt-firmware openssl mtools dosfstools busybox-static cpio gzip
   ```
-- **Guest kernel note:** `guest/build_guest.sh` automatically selects the newest readable non-rescue `/boot/vmlinuz-*`. On hosts where `/boot/vmlinuz-*` is mode `0600` (common on Ubuntu), pass a readable kernel image via:
+- Guest kernel note: `guest/build_guest.sh` automatically selects the newest readable non-rescue `/boot/vmlinuz-*`. On hosts where `/boot/vmlinuz-*` is mode `0600` (common on Ubuntu), pass a readable kernel image via:
   ```bash
   FWLAB_KERNEL=/path/to/vmlinuz make build
   ```
@@ -143,23 +141,22 @@ python3 exercise/drill.py submit \
 
 ## Security & Verification Guarantees
 
-- **Real per-cert `sbverify` enforcement:** `flash_manifest.py` extracts every enrolled X.509 certificate from `OVMF_VARS.fd` (`db`) and executes `sbverify --cert` against each one. `detect.py` and `audit_2023.py` trust an EFI binary **only** when `sbverify` succeeds (`sb_valid=True`), blocking both 1-bit tampering and `--addcert db.crt` PKCS#7 certificate-bag spoofing.
-- **Fail-closed telemetry checks:** missing/empty `eventlog.bin` (`tpm_eventlog_missing`), missing/malformed guest `PCR[0..7]` (`tpm_pcr_telemetry_missing`), or missing/invalid cryptographic TPM quotes (`tpm_quote_verification_failed`) raise **CRITICAL** alerts on non-blocked boots instead of reporting clean state.
-- **Cryptographic TPM 2.0 attestation:** the host provisions a persistent ECC Attestation Key (`0x81010002`) in `tpmstate.template` and exports `tpm_ak.pem`. On every boot the guest requests a fresh 128-bit random nonce over COM2, executes `tpm2_quote` inside the guest over `PCR[0..7]`, and the host verifies the signature, nonce, and PCR values via `tpm2_checkquote`.
-- **Anti-grep blind drills & word-boundary scoring:** `keys/gen_keys.sh` uses a neutral CN (`Third-Party EFI Signing CA 2026`), `exercise/drill.py` randomizes telltale strings in exported artifacts (`nvram_vars.json`, `guest_telemetry.json`, `ovmf_debug.log`), and remediation keywords match on strict word boundaries (`\b...\b`, so `"scan"` / `"because"` never match `"ca"`). `audit_2023.py` never classifies certs by `"Rogue"` substrings — it checks explicit expected modern CA SHA-256 fingerprints.
+- Real per-cert `sbverify` enforcement: `flash_manifest.py` extracts every enrolled X.509 certificate from `OVMF_VARS.fd` (`db`) and executes `sbverify --cert` against each one. `detect.py` and `audit_2023.py` trust an EFI binary **only** when `sbverify` succeeds (`sb_valid=True`), blocking both 1-bit tampering and `--addcert db.crt` PKCS#7 certificate-bag spoofing.
+- Fail-closed telemetry checks: missing/empty `eventlog.bin` (`tpm_eventlog_missing`), missing/malformed guest `PCR[0..7]` (`tpm_pcr_telemetry_missing`), or missing/invalid cryptographic TPM quotes (`tpm_quote_verification_failed`) raise **CRITICAL** alerts on non-blocked boots instead of reporting clean state.
+- Cryptographic TPM 2.0 attestation: the host provisions a persistent ECC Attestation Key (`0x81010002`) in `tpmstate.template` and exports `tpm_ak.pem`. On every boot the guest requests a fresh 128-bit random nonce over COM2, executes `tpm2_quote` inside the guest over `PCR[0..7]`, and the host verifies the signature, nonce, and PCR values via `tpm2_checkquote`.
+- Anti-grep blind drills & word-boundary scoring: `keys/gen_keys.sh` uses a neutral CN (`Third-Party EFI Signing CA 2026`), `exercise/drill.py` randomizes telltale strings in exported artifacts (`nvram_vars.json`, `guest_telemetry.json`, `ovmf_debug.log`), and remediation keywords match on strict word boundaries (`\b...\b`, so `"scan"` / `"because"` never match `"ca"`). `audit_2023.py` never classifies certs by `"Rogue"` substrings; it checks explicit expected modern CA SHA-256 fingerprints.
 
 ---
 
 ## Safety, Model Boundaries & Known Host Quirks
 
-- **Local-only & unprivileged:** runs entirely inside this repo directory with zero `sudo` during build/run/test. Never touches host `/sys/firmware/efi/efivars`, host ESP, `flashrom`, bootloader, firewall, systemd services, or Docker.
-- **Zero guest networking:** QEMU always launches with `-nic none`. Lab signing keys stay in gitignored `work/keys/` (`chmod 600`).
-- **What QEMU does NOT model:** Intel Boot Guard, Intel ME/CSME, or hardware SPI flash locks (`BIOS_CNTL`, Protected Ranges). Most CHIPSEC SPI checks prove nothing in a VM.
-- **Explicit engineering nuances:**
-  - `virt-fw-vars` inserts an empty SHA-256 placeholder (`e3b0c442...`) when creating an empty `dbx`; `flash_manifest.py`, `audit_2023.py`, and `detect.py` separate placeholder entries from real revocations.
-  - Guest Linux kernels with `CONFIG_IMA` extend `PCR[10]` outside the UEFI TCG2 BIOS event log; `tpm_audit.py` replays and verifies firmware `PCR[0..7]` strictly.
+- Local-only & unprivileged: runs entirely inside this repo directory with zero `sudo` during build/run/test. Never touches host `/sys/firmware/efi/efivars`, host ESP, `flashrom`, bootloader, firewall, systemd services, or Docker.
+- Zero guest networking: QEMU always launches with `-nic none`. Lab signing keys stay in gitignored `work/keys/` (`chmod 600`).
+- What QEMU does NOT model: Intel Boot Guard, Intel ME/CSME, or hardware SPI flash locks (`BIOS_CNTL`, Protected Ranges). Most CHIPSEC SPI checks prove nothing in a VM.
+- Explicit engineering nuances: - `virt-fw-vars` inserts an empty SHA-256 placeholder (`e3b0c442...`) when creating an empty `dbx`; `flash_manifest.py`, `audit_2023.py`, and `detect.py` separate placeholder entries from real revocations.
+  - Guest Linux kernels with `CONFIG_IMA` extend `PCR[10]` outside the UEFI TCG2 BIOS event log; `tpm_audit.py` replays and verifies firmware `PCR[0..7]`.
   - `MTC` (`MonotonicCounter`) increments naturally on every persistent boot and is excluded from security NVRAM diffs (still noted as info in reports).
-  - **Intermittent host early-DXE stall:** on Linux `7.3.11` + QEMU `11.1.4` + `edk2-stable202611` (`q35,smm=on,accel=kvm`), both `tpm-crb` and `tpm-tis` exhibit an occasional early DXE stall (around `Tcg2.StructureVersion - 01.01` or `Tcg2Dxe: MeasureVariable`). `vm/run_vm.py` performs up to `2` transparent retries from clean images/TPM state for pre-OS stalls only (`--retries N` or `FWLAB_VM_RETRIES=N`), logging a `WARN` to `stderr` with the last debugcon line and recording `retries_used` in `run_meta.json`. Pass `--retries 0` / `FWLAB_VM_RETRIES=0` to fail on the first stall. Security failures (`expect_boot_blocked` booting into the OS) and non-timeout crashes are never retried.
+  - Intermittent host early-DXE stall: on Linux `7.3.11` + QEMU `11.1.4` + `edk2-stable202611` (`q35,smm=on,accel=kvm`), both `tpm-crb` and `tpm-tis` exhibit an occasional early DXE stall (around `Tcg2.StructureVersion - 01.01` or `Tcg2Dxe: MeasureVariable`). `vm/run_vm.py` performs up to `2` transparent retries from clean images/TPM state for pre-OS stalls only (`--retries N` or `FWLAB_VM_RETRIES=N`), logging a `WARN` to `stderr` with the last debugcon line and recording `retries_used` in `run_meta.json`. Pass `--retries 0` / `FWLAB_VM_RETRIES=0` to fail on the first stall. Security failures (`expect_boot_blocked` booting into the OS) and non-timeout crashes are never retried.
   - `FWLAB_TPM_DEVICE` can switch between `tpm-crb` (default) and `tpm-tis` (re-run `make baseline` after changing, since the ACPI `TPM2` table shifts `PCR[1]`).
 
 ---
